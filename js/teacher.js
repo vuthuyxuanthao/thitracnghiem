@@ -14,6 +14,94 @@ import {
 } from './utils.js';
 
 const THEME_COLORS = ['#5e35b1', '#1a73e8', '#0f9d58', '#d93025', '#e65100', '#00838f'];
+const TEACHER_CACHE_TTL_MS = 20000;
+const TEACHER_CACHE_PREFIX = 'exam_tc_v1_';
+
+function readTeacherCache(key) {
+  try {
+    const raw = sessionStorage.getItem(`${TEACHER_CACHE_PREFIX}${key}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTeacherCache(key, data) {
+  try {
+    sessionStorage.setItem(
+      `${TEACHER_CACHE_PREFIX}${key}`,
+      JSON.stringify({ fetchedAt: Date.now(), data })
+    );
+  } catch {
+    // Ignore storage quota overflow
+  }
+}
+
+function clearTeacherCaches() {
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(TEACHER_CACHE_PREFIX)) keysToRemove.push(k);
+    }
+    keysToRemove.forEach((k) => sessionStorage.removeItem(k));
+  } catch {
+    // Ignore sessionStorage error
+  }
+}
+
+function computeLocalSubmissionStats(rows) {
+  const count = rows.length;
+  if (count === 0) {
+    return { count: 0, avgScore10: 0, maxScore10: 0, minScore10: 0, passRate: 0 };
+  }
+  let sum = 0;
+  let max = -Infinity;
+  let min = Infinity;
+  let pass = 0;
+  for (const r of rows) {
+    const sc = Number(r.score10) || 0;
+    sum += sc;
+    if (sc > max) max = sc;
+    if (sc < min) min = sc;
+    if (sc >= 5) pass++;
+  }
+  const round2 = (n) => Math.round(n * 100) / 100;
+  return {
+    count,
+    avgScore10: round2(sum / count),
+    maxScore10: round2(max),
+    minScore10: round2(min),
+    passRate: round2((pass / count) * 100),
+  };
+}
+
+function filterAndSortSubmissionsLocal(baseRows, { examId, className, searchText, sortMode }) {
+  const clsLower = String(className || '').trim().toLowerCase();
+  const qLower = String(searchText || '').trim().toLowerCase();
+  const filtered = baseRows.filter((r) => {
+    if (examId && String(r.examId) !== String(examId)) return false;
+    if (clsLower && String(r.studentClass || '').toLowerCase() !== clsLower) return false;
+    if (qLower) {
+      const hay = `${r.studentName || ''} ${r.studentCode || ''} ${r.studentClass || ''}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (sortMode === 'time') {
+      return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
+    }
+    const cmpCls = String(a.studentClass || '').localeCompare(String(b.studentClass || ''), 'vi');
+    if (cmpCls !== 0) return cmpCls;
+    const cmpName = String(a.studentName || '').localeCompare(String(b.studentName || ''), 'vi');
+    if (cmpName !== 0) return cmpName;
+    return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
+  });
+
+  return filtered;
+}
 
 /**
  * Entry point for the Teacher Portal.
@@ -77,21 +165,132 @@ function renderTeacherLogin(app) {
 }
 
 function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
+  const cachedClasses = readTeacherCache('classes');
+  const cachedExams = readTeacherCache('exams');
+  const cachedAllSubs = readTeacherCache('subs_ALL');
+
   const state = {
     tab: 'exams', // 'exams' | 'classes' | 'submissions' | 'settings'
     editingExam: null,
-    exams: [],
-    classes: [],
+    exams: cachedExams?.data || [],
+    examsFetchedAt: cachedExams?.fetchedAt || 0,
+    classes: cachedClasses?.data || [],
+    classesFetchedAt: cachedClasses?.fetchedAt || 0,
+    classSearchText: '',
     selectedExamId: '',
     selectedClass: '',
     searchText: '',
     sortMode: 'class', // 'class' | 'time'
+    submissionsByExam: cachedAllSubs ? { ALL: cachedAllSubs } : {},
+    qStatsByScope: {},
+    prefetchStarted: false,
   };
 
-  async function refreshClasses() {
-    const res = await apiRequest('/api/teacher/classes', { auth: true });
-    state.classes = res.classes || [];
-    return state.classes;
+  function invalidateClassCache() {
+    state.classesFetchedAt = 0;
+  }
+
+  function invalidateExamCache() {
+    state.examsFetchedAt = 0;
+  }
+
+  function invalidateSubmissionsCache(examId = '') {
+    if (!examId) {
+      state.submissionsByExam = {};
+      state.qStatsByScope = {};
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith(`${TEACHER_CACHE_PREFIX}subs_`)) sessionStorage.removeItem(k);
+        }
+      } catch {}
+    } else {
+      delete state.submissionsByExam[examId];
+      delete state.submissionsByExam.ALL;
+      Object.keys(state.qStatsByScope).forEach((k) => {
+        if (k.startsWith(`${examId}::`)) delete state.qStatsByScope[k];
+      });
+    }
+  }
+
+  let classesPromise = null;
+  async function refreshClasses(force = false) {
+    if (!force && state.classes.length > 0 && Date.now() - state.classesFetchedAt < TEACHER_CACHE_TTL_MS) {
+      return state.classes;
+    }
+    if (classesPromise && !force) return classesPromise;
+    classesPromise = apiRequest('/api/teacher/classes', { auth: true })
+      .then((res) => {
+        state.classes = res.classes || [];
+        state.classesFetchedAt = Date.now();
+        writeTeacherCache('classes', state.classes);
+        return state.classes;
+      })
+      .finally(() => {
+        classesPromise = null;
+      });
+    return classesPromise;
+  }
+
+  let examsPromise = null;
+  async function refreshExams(force = false) {
+    if (!force && state.exams.length > 0 && Date.now() - state.examsFetchedAt < TEACHER_CACHE_TTL_MS) {
+      return state.exams;
+    }
+    if (examsPromise && !force) return examsPromise;
+    examsPromise = apiRequest('/api/teacher/exams', { auth: true })
+      .then((res) => {
+        state.exams = res.exams || [];
+        state.examsFetchedAt = Date.now();
+        writeTeacherCache('exams', state.exams);
+        return state.exams;
+      })
+      .finally(() => {
+        examsPromise = null;
+      });
+    return examsPromise;
+  }
+
+  function getCachedSubsEntry(examId) {
+    const key = examId || 'ALL';
+    if (state.submissionsByExam[key]) return state.submissionsByExam[key];
+    const stored = readTeacherCache(`subs_${key}`);
+    if (stored) {
+      state.submissionsByExam[key] = stored;
+      return stored;
+    }
+    return null;
+  }
+
+  async function fetchSubmissionsForExam(examId = '', force = false) {
+    const key = examId || 'ALL';
+    const existing = getCachedSubsEntry(examId);
+    if (!force && existing && Date.now() - existing.fetchedAt < TEACHER_CACHE_TTL_MS) {
+      return existing.data;
+    }
+    const params = new URLSearchParams();
+    if (examId) params.set('examId', examId);
+    params.set('sort', 'class');
+    const data = await apiRequest(`/api/teacher/submissions?${params.toString()}`, { auth: true });
+    const entry = { fetchedAt: Date.now(), data };
+    state.submissionsByExam[key] = entry;
+    if (examId && data.questionStats) {
+      state.qStatsByScope[`${examId}::`] = data.questionStats;
+    }
+    writeTeacherCache(`subs_${key}`, data);
+    return data;
+  }
+
+  function warmSubmissionsInBackground() {
+    if (state.prefetchStarted) return;
+    state.prefetchStarted = true;
+    const allEntry = getCachedSubsEntry('');
+    if (allEntry && Date.now() - allEntry.fetchedAt < TEACHER_CACHE_TTL_MS) return;
+    setTimeout(() => {
+      if (state.tab === 'exams' && !state.editingExam) {
+        fetchSubmissionsForExam('', false).catch(() => {});
+      }
+    }, 150);
   }
 
   async function renderShell() {
@@ -106,6 +305,8 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         },
         onSaved: () => {
           state.editingExam = null;
+          invalidateExamCache();
+          invalidateSubmissionsCache();
           state.tab = 'exams';
           renderShell();
         },
@@ -144,6 +345,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
     document.getElementById('teacher-logout-btn').addEventListener('click', async () => {
       await apiRequest('/api/teacher/logout', { method: 'POST', auth: true }).catch(() => {});
+      clearTeacherCaches();
       setTeacherToken('');
       showToast('Đã đăng xuất.', 'info');
       renderTeacherLogin(app);
@@ -230,6 +432,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             body: { isOpenForExam: true, exclusive: true },
             auth: true,
           });
+          invalidateClassCache();
           showToast('Đã chuyển lớp được phép vào thi!', 'success');
           reloadFn();
         } catch (err) {
@@ -246,6 +449,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             body: {},
             auth: true,
           });
+          invalidateClassCache();
           showToast('Đã cập nhật trạng thái lớp.', 'success');
           reloadFn();
         } catch (err) {
@@ -255,16 +459,10 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
     });
   }
 
-  async function loadAndRenderExamsTab(container) {
-    container.innerHTML = `<div class="card empty-state">Đang tải danh sách đề thi...</div>`;
-    try {
-      const [examData, classes] = await Promise.all([
-        apiRequest('/api/teacher/exams', { auth: true }),
-        refreshClasses(),
-      ]);
-      state.exams = examData.exams || [];
+  async function loadAndRenderExamsTab(container, { force = false } = {}) {
+    const paintExamsView = () => {
+      const classes = state.classes;
       const classMap = new Map(classes.map((c) => [c.id, c]));
-
       const quickBarHtml = renderActiveClassQuickBar(classes);
 
       if (state.exams.length === 0) {
@@ -275,7 +473,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             <button type="button" class="btn btn-primary" id="empty-create-btn">+ Tạo đề thi đầu tiên</button>
           </div>
         `;
-        bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container));
+        bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container, { force: true }));
         document.getElementById('empty-create-btn')?.addEventListener('click', () => {
           state.editingExam = createBlankExam();
           renderShell();
@@ -363,7 +561,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         </div>
       `;
 
-      bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container));
+      bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container, { force: true }));
 
       container.querySelectorAll('[data-copy-link]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -404,8 +602,9 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
               body: {},
               auth: true,
             });
+            invalidateExamCache();
             showToast('Đã cập nhật trạng thái đề thi.', 'success');
-            loadAndRenderExamsTab(container);
+            loadAndRenderExamsTab(container, { force: true });
           } catch (err) {
             showToast(err.message, 'error');
           }
@@ -420,8 +619,9 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
               body: {},
               auth: true,
             });
+            invalidateExamCache();
             showToast(`Đã nhân bản thành mã đề ${res.code}`, 'success');
-            loadAndRenderExamsTab(container);
+            loadAndRenderExamsTab(container, { force: true });
           } catch (err) {
             showToast(err.message, 'error');
           }
@@ -443,26 +643,230 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
               auth: true,
             });
             if (state.selectedExamId === btn.dataset.delExam) state.selectedExamId = '';
+            invalidateExamCache();
+            invalidateSubmissionsCache(btn.dataset.delExam);
             showToast('Đã xóa đề thi.', 'success');
-            loadAndRenderExamsTab(container);
+            loadAndRenderExamsTab(container, { force: true });
           } catch (err) {
             showToast(err.message, 'error');
           }
         });
       });
+    };
+
+    const hasWarm = state.examsFetchedAt > 0 && state.classesFetchedAt > 0;
+    if (!force && hasWarm) {
+      paintExamsView();
+      warmSubmissionsInBackground();
+      const stale =
+        Date.now() - state.examsFetchedAt >= TEACHER_CACHE_TTL_MS ||
+        Date.now() - state.classesFetchedAt >= TEACHER_CACHE_TTL_MS;
+      if (!stale) return;
+
+      const prevSnap = JSON.stringify({ e: state.exams, c: state.classes });
+      Promise.all([refreshExams(true), refreshClasses(true)])
+        .then(() => {
+          if (state.tab !== 'exams' || !container.isConnected) return;
+          if (JSON.stringify({ e: state.exams, c: state.classes }) !== prevSnap) {
+            paintExamsView();
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (!force && state.exams.length === 0 && state.classes.length === 0) {
+      container.innerHTML = `<div class="card empty-state">Đang tải danh sách đề thi...</div>`;
+    }
+    try {
+      await Promise.all([refreshExams(force), refreshClasses(force)]);
+      if (state.tab === 'exams' && container.isConnected) {
+        paintExamsView();
+        warmSubmissionsInBackground();
+      }
     } catch (err) {
       container.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
     }
   }
 
-  async function loadAndRenderClassesTab(container) {
-    container.innerHTML = `<div class="card empty-state">Đang tải danh sách Lớp &amp; Học sinh...</div>`;
-    try {
-      const classes = await refreshClasses();
+  async function loadAndRenderClassesTab(container, { force = false } = {}) {
+    const renderClassesDynamic = (listHost) => {
+      const classes = state.classes;
+      const qLower = state.classSearchText.trim().toLowerCase();
+      const quickBarHtml = renderActiveClassQuickBar(classes);
 
-      const createClassCard = `
+      if (classes.length === 0) {
+        listHost.innerHTML = `${quickBarHtml}<div class="card empty-state">Chưa có lớp nào. Hãy thêm lớp ở khung phía trên.</div>`;
+        bindQuickClassBarEvents(listHost, () => loadAndRenderClassesTab(container, { force: true }));
+        return;
+      }
+
+      const cards = [];
+      for (const cls of classes) {
+        const allStudents = cls.students || [];
+        const matchedStudents = qLower
+          ? allStudents.filter((s) => {
+              const hay = `${s.fullName || ''} ${s.studentCode || ''} ${cls.name || ''}`.toLowerCase();
+              return hay.includes(qLower);
+            })
+          : allStudents;
+
+        if (qLower && matchedStudents.length === 0 && !cls.name.toLowerCase().includes(qLower)) {
+          continue;
+        }
+
+        cards.push(`
+          <div class="card">
+            <div class="toolbar" style="margin-bottom:12px;">
+              <div class="toolbar-group">
+                <h3 style="margin:0;">Lớp ${escapeHtml(cls.name)}</h3>
+                <span class="chip">Khối ${cls.grade}</span>
+                <span class="chip">${qLower ? `${matchedStudents.length}/${cls.studentCount}` : cls.studentCount} học sinh</span>
+                ${
+                  cls.isOpenForExam
+                    ? '<span class="chip success">Đang mở vào thi</span>'
+                    : '<span class="chip">Đang khóa</span>'
+                }
+              </div>
+              <div class="toolbar-group">
+                <button type="button" class="btn btn-soft btn-sm" data-add-students="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">+ Thêm / Dán danh sách HS</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-quick-exclusive="${escapeHtml(cls.id)}">Chỉ mở lớp này thi</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-quick-toggle="${escapeHtml(cls.id)}">${cls.isOpenForExam ? 'Khóa lớp' : 'Mở thêm'}</button>
+                <button type="button" class="btn btn-danger btn-sm" data-del-class="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">Xóa lớp</button>
+              </div>
+            </div>
+
+            ${
+              allStudents.length === 0
+                ? `<div class="muted">Lớp này chưa có học sinh nào. Bấm "+ Thêm / Dán danh sách HS" để nhập tên học sinh.</div>`
+                : matchedStudents.length === 0
+                ? `<div class="muted">Không tìm thấy học sinh phù hợp "${escapeHtml(state.classSearchText)}".</div>`
+                : `
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th style="width:60px;">STT</th>
+                        <th>Họ và tên học sinh</th>
+                        <th style="width:160px;">SBD / Mã HS</th>
+                        <th style="width:180px;">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${matchedStudents
+                        .map(
+                          (s, idx) => `
+                          <tr>
+                            <td>${idx + 1}</td>
+                            <td><strong>${escapeHtml(s.fullName)}</strong></td>
+                            <td>${s.studentCode ? escapeHtml(s.studentCode) : '<span class="muted">—</span>'}</td>
+                            <td>
+                              <div class="toolbar-group">
+                                <button type="button" class="btn btn-secondary btn-sm" data-edit-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}" data-stu-code="${escapeHtml(s.studentCode || '')}">Sửa</button>
+                                <button type="button" class="btn btn-danger btn-sm" data-del-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}">Xóa</button>
+                              </div>
+                            </td>
+                          </tr>
+                        `
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `
+            }
+          </div>
+        `);
+      }
+
+      listHost.innerHTML =
+        quickBarHtml +
+        (cards.length > 0
+          ? cards.join('')
+          : `<div class="card empty-state">Không tìm thấy học sinh nào khớp "${escapeHtml(state.classSearchText)}".</div>`);
+
+      bindQuickClassBarEvents(listHost, () => loadAndRenderClassesTab(container, { force: true }));
+
+      listHost.querySelectorAll('[data-add-students]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          openAddStudentsModal(btn.dataset.addStudents, btn.dataset.clsName, () => {
+            invalidateClassCache();
+            loadAndRenderClassesTab(container, { force: true });
+          });
+        });
+      });
+
+      listHost.querySelectorAll('[data-del-class]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const ok = await confirmDialog(
+            `Xóa Lớp ${btn.dataset.clsName}?`,
+            `Xóa Lớp ${btn.dataset.clsName} sẽ xóa danh sách học sinh trong lớp này (các bài thi đã nộp trước đây vẫn được giữ lại).`,
+            'Xóa lớp',
+            true
+          );
+          if (!ok) return;
+          try {
+            await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.delClass)}`, {
+              method: 'DELETE',
+              auth: true,
+            });
+            invalidateClassCache();
+            showToast(`Đã xóa Lớp ${btn.dataset.clsName}.`, 'success');
+            loadAndRenderClassesTab(container, { force: true });
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+      });
+
+      listHost.querySelectorAll('[data-edit-stu]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          openEditStudentModal(
+            btn.dataset.editStu,
+            btn.dataset.stuName,
+            btn.dataset.stuCode,
+            () => {
+              invalidateClassCache();
+              loadAndRenderClassesTab(container, { force: true });
+            }
+          );
+        });
+      });
+
+      listHost.querySelectorAll('[data-del-stu]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const ok = await confirmDialog(
+            'Xóa học sinh?',
+            `Xóa học sinh "${btn.dataset.delStuName}" khỏi danh sách lớp?`,
+            'Xóa',
+            true
+          );
+          if (!ok) return;
+          try {
+            await apiRequest(`/api/teacher/students/${encodeURIComponent(btn.dataset.delStu)}`, {
+              method: 'DELETE',
+              auth: true,
+            });
+            invalidateClassCache();
+            showToast('Đã xóa học sinh.', 'success');
+            loadAndRenderClassesTab(container, { force: true });
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+      });
+    };
+
+    const paintClassesScaffold = () => {
+      container.innerHTML = `
         <div class="card">
-          <h3 style="margin-top:0;margin-bottom:12px;">Thêm Lớp mới (Tiểu học Khối 3, 4, 5)</h3>
+          <div class="toolbar" style="margin-bottom:12px;">
+            <h3 style="margin:0;">Thêm Lớp mới (Tiểu học Khối 3, 4, 5)</h3>
+            <div class="toolbar-group">
+              <input id="class-stu-search" class="input" style="max-width:230px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
+              <button type="button" class="btn btn-secondary btn-sm" id="refresh-classes-btn">Làm mới</button>
+            </div>
+          </div>
           <form id="create-class-form" class="toolbar">
             <div class="toolbar-group" style="flex:1;">
               <input id="new-class-name" class="input" style="max-width:200px;" placeholder="Tên lớp (VD: 3A, 4B, 5C)" required maxlength="40" />
@@ -479,81 +883,21 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             <button type="submit" class="btn btn-primary">+ Thêm Lớp</button>
           </form>
         </div>
+        <div id="classes-list-host"></div>
       `;
 
-      const quickBarHtml = renderActiveClassQuickBar(classes);
+      const listHost = container.querySelector('#classes-list-host');
+      renderClassesDynamic(listHost);
 
-      const classesListHtml =
-        classes.length === 0
-          ? `<div class="card empty-state">Chưa có lớp nào. Hãy thêm lớp ở khung phía trên.</div>`
-          : classes
-              .map(
-                (cls) => `
-              <div class="card">
-                <div class="toolbar" style="margin-bottom:12px;">
-                  <div class="toolbar-group">
-                    <h3 style="margin:0;">Lớp ${escapeHtml(cls.name)}</h3>
-                    <span class="chip">Khối ${cls.grade}</span>
-                    <span class="chip">${cls.studentCount} học sinh</span>
-                    ${
-                      cls.isOpenForExam
-                        ? '<span class="chip success">Đang mở vào thi</span>'
-                        : '<span class="chip">Đang khóa</span>'
-                    }
-                  </div>
-                  <div class="toolbar-group">
-                    <button type="button" class="btn btn-soft btn-sm" data-add-students="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">+ Thêm / Dán danh sách HS</button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-quick-exclusive="${escapeHtml(cls.id)}">Chỉ mở lớp này thi</button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-quick-toggle="${escapeHtml(cls.id)}">${cls.isOpenForExam ? 'Khóa lớp' : 'Mở thêm'}</button>
-                    <button type="button" class="btn btn-danger btn-sm" data-del-class="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">Xóa lớp</button>
-                  </div>
-                </div>
+      document.getElementById('class-stu-search').addEventListener('input', (e) => {
+        state.classSearchText = e.target.value;
+        renderClassesDynamic(listHost);
+      });
 
-                ${
-                  cls.students.length === 0
-                    ? `<div class="muted">Lớp này chưa có học sinh nào. Bấm "+ Thêm / Dán danh sách HS" để nhập tên học sinh.</div>`
-                    : `
-                    <div class="table-wrap">
-                      <table class="data-table">
-                        <thead>
-                          <tr>
-                            <th style="width:60px;">STT</th>
-                            <th>Họ và tên học sinh</th>
-                            <th style="width:160px;">SBD / Mã HS</th>
-                            <th style="width:180px;">Thao tác</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          ${cls.students
-                            .map(
-                              (s, idx) => `
-                              <tr>
-                                <td>${idx + 1}</td>
-                                <td><strong>${escapeHtml(s.fullName)}</strong></td>
-                                <td>${s.studentCode ? escapeHtml(s.studentCode) : '<span class="muted">—</span>'}</td>
-                                <td>
-                                  <div class="toolbar-group">
-                                    <button type="button" class="btn btn-secondary btn-sm" data-edit-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}" data-stu-code="${escapeHtml(s.studentCode || '')}">Sửa</button>
-                                    <button type="button" class="btn btn-danger btn-sm" data-del-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}">Xóa</button>
-                                  </div>
-                                </td>
-                              </tr>
-                            `
-                            )
-                            .join('')}
-                        </tbody>
-                      </table>
-                    </div>
-                  `
-                }
-              </div>
-            `
-              )
-              .join('');
-
-      container.innerHTML = createClassCard + quickBarHtml + classesListHtml;
-
-      bindQuickClassBarEvents(container, () => loadAndRenderClassesTab(container));
+      document.getElementById('refresh-classes-btn').addEventListener('click', () => {
+        invalidateClassCache();
+        loadAndRenderClassesTab(container, { force: true });
+      });
 
       document.getElementById('create-class-form').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -566,75 +910,40 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             body: { name, grade, isOpenForExam },
             auth: true,
           });
+          invalidateClassCache();
           showToast(`Đã tạo Lớp ${name}!`, 'success');
-          loadAndRenderClassesTab(container);
+          loadAndRenderClassesTab(container, { force: true });
         } catch (err) {
           showToast(err.message, 'error');
         }
       });
+    };
 
-      container.querySelectorAll('[data-add-students]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          openAddStudentsModal(btn.dataset.addStudents, btn.dataset.clsName, () =>
-            loadAndRenderClassesTab(container)
-          );
-        });
-      });
+    if (!force && state.classesFetchedAt > 0) {
+      paintClassesScaffold();
+      if (Date.now() - state.classesFetchedAt < TEACHER_CACHE_TTL_MS) return;
 
-      container.querySelectorAll('[data-del-class]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const ok = await confirmDialog(
-            `Xóa Lớp ${btn.dataset.clsName}?`,
-            `Xóa Lớp ${btn.dataset.clsName} sẽ xóa danh sách học sinh trong lớp này (các bài thi đã nộp trước đây vẫn được giữ lại).`,
-            'Xóa lớp',
-            true
-          );
-          if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.delClass)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            showToast(`Đã xóa Lớp ${btn.dataset.clsName}.`, 'success');
-            loadAndRenderClassesTab(container);
-          } catch (err) {
-            showToast(err.message, 'error');
+      const prevSnap = JSON.stringify(state.classes);
+      refreshClasses(true)
+        .then(() => {
+          if (state.tab !== 'classes' || !container.isConnected) return;
+          if (JSON.stringify(state.classes) !== prevSnap) {
+            const listHost = container.querySelector('#classes-list-host');
+            if (listHost) renderClassesDynamic(listHost);
           }
-        });
-      });
+        })
+        .catch(() => {});
+      return;
+    }
 
-      container.querySelectorAll('[data-edit-stu]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          openEditStudentModal(
-            btn.dataset.editStu,
-            btn.dataset.stuName,
-            btn.dataset.stuCode,
-            () => loadAndRenderClassesTab(container)
-          );
-        });
-      });
-
-      container.querySelectorAll('[data-del-stu]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const ok = await confirmDialog(
-            'Xóa học sinh?',
-            `Xóa học sinh "${btn.dataset.delStuName}" khỏi danh sách lớp?`,
-            'Xóa',
-            true
-          );
-          if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/students/${encodeURIComponent(btn.dataset.delStu)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            showToast('Đã xóa học sinh.', 'success');
-            loadAndRenderClassesTab(container);
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
-        });
-      });
+    if (!force && state.classes.length === 0) {
+      container.innerHTML = `<div class="card empty-state">Đang tải danh sách Lớp &amp; Học sinh...</div>`;
+    }
+    try {
+      await refreshClasses(force);
+      if (state.tab === 'classes' && container.isConnected) {
+        paintClassesScaffold();
+      }
     } catch (err) {
       container.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
     }
@@ -729,31 +1038,139 @@ Phạm Quốc Hưng | HS004" required></textarea>
     });
   }
 
-  async function loadAndRenderSubmissionsTab(container) {
-    container.innerHTML = `<div class="card empty-state">Đang tải danh sách bài làm...</div>`;
+  async function loadAndRenderSubmissionsTab(container, { force = false } = {}) {
+    const getBestBaseData = () => {
+      const scopedEntry = getCachedSubsEntry(state.selectedExamId);
+      if (scopedEntry) return scopedEntry.data;
+      if (state.selectedExamId) {
+        const allEntry = getCachedSubsEntry('');
+        if (allEntry) {
+          const filteredByExam = (allEntry.data.submissions || []).filter(
+            (r) => String(r.examId) === String(state.selectedExamId)
+          );
+          const clsSet = new Set();
+          filteredByExam.forEach((r) => {
+            if (r.studentClass) clsSet.add(r.studentClass);
+          });
+          return {
+            submissions: filteredByExam,
+            classes: Array.from(clsSet).sort((a, b) => a.localeCompare(b, 'vi')),
+            stats: computeLocalSubmissionStats(filteredByExam),
+            questionStats: [],
+          };
+        }
+      }
+      return null;
+    };
 
-    try {
-      if (state.exams.length === 0) {
-        const exRes = await apiRequest('/api/teacher/exams', { auth: true });
-        state.exams = exRes.exams || [];
+    const refreshQuestionStatsForClass = async () => {
+      if (!state.selectedExamId || !state.selectedClass) return;
+      const scopeKey = `${state.selectedExamId}::${state.selectedClass}`;
+      if (state.qStatsByScope[scopeKey]) return;
+      try {
+        const qParams = new URLSearchParams({
+          examId: state.selectedExamId,
+          class: state.selectedClass,
+          sort: state.sortMode,
+        });
+        const res = await apiRequest(`/api/teacher/submissions?${qParams.toString()}`, { auth: true });
+        state.qStatsByScope[scopeKey] = res.questionStats || [];
+        if (state.tab === 'submissions' && container.isConnected && !state.searchText) {
+          renderDynamicArea();
+        }
+      } catch {
+        // Ignore non-critical background questionStats refresh
+      }
+    };
+
+    const renderExportControls = () => {
+      const exportHost = container.querySelector('#subs-export-host');
+      if (!exportHost) return;
+      const selectedExamObj = state.exams.find((e) => e.id === state.selectedExamId);
+      const classTargetText = state.selectedClass ? `Lớp ${state.selectedClass}` : 'Tất cả lớp';
+
+      if (!selectedExamObj) {
+        exportHost.innerHTML = `<span class="muted">Chọn 1 đề thi cụ thể ở ô đầu tiên để xuất bảng điểm &amp; bài làm cả lớp</span>`;
+        return;
       }
 
-      const params = new URLSearchParams();
-      if (state.selectedExamId) params.set('examId', state.selectedExamId);
-      if (state.selectedClass) params.set('class', state.selectedClass);
-      if (state.searchText) params.set('q', state.searchText);
-      params.set('sort', state.sortMode);
+      exportHost.innerHTML = `
+        <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Lấy Bảng điểm ${escapeHtml(classTargetText)} (CSV)</button>
+        <button type="button" class="btn btn-soft btn-sm" id="export-html-btn">Lưu toàn bộ bài làm ${escapeHtml(classTargetText)} (HTML)</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="export-detail-csv-btn">Chi tiết câu trả lời (CSV)</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">JSON</button>
+      `;
 
-      const data = await apiRequest(`/api/teacher/submissions?${params.toString()}`, { auth: true });
-      const { submissions, classes, stats, questionStats } = data;
-      const selectedExamObj = state.exams.find((e) => e.id === state.selectedExamId);
-
-      // Helper to build export URL scoped to selected exam & optional class
       const buildExportUrl = (format, clsName) => {
         const q = new URLSearchParams({ format });
         if (clsName) q.set('class', clsName);
         return `/api/teacher/exams/${encodeURIComponent(selectedExamObj.id)}/export?${q.toString()}`;
       };
+
+      const cls = state.selectedClass;
+      const slug = cls ? `Lop_${cls}_` : '';
+      exportHost.querySelector('#export-csv-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(buildExportUrl('csv', cls), `BangDiem_${slug}${selectedExamObj.code}.csv`).catch((err) =>
+          showToast(err.message, 'error')
+        );
+      });
+      exportHost.querySelector('#export-html-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(buildExportUrl('html', cls), `ToanBoBaiLam_${slug}${selectedExamObj.code}.html`).catch(
+          (err) => showToast(err.message, 'error')
+        );
+      });
+      exportHost.querySelector('#export-detail-csv-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(
+          buildExportUrl('detail-csv', cls),
+          `ChiTietBaiLam_${slug}${selectedExamObj.code}.csv`
+        ).catch((err) => showToast(err.message, 'error'));
+      });
+      exportHost.querySelector('#export-json-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(buildExportUrl('json', cls), `BaiLam_${slug}${selectedExamObj.code}.json`).catch((err) =>
+          showToast(err.message, 'error')
+        );
+      });
+    };
+
+    const syncClassSelectOptions = (classes) => {
+      const sel = container.querySelector('#filter-class');
+      if (!sel) return;
+      sel.innerHTML = `
+        <option value="">Tất cả lớp</option>
+        ${(classes || [])
+          .map(
+            (cls) =>
+              `<option value="${escapeHtml(cls)}" ${state.selectedClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
+          )
+          .join('')}
+      `;
+    };
+
+    const renderDynamicArea = () => {
+      const bodyHost = container.querySelector('#subs-body-host');
+      if (!bodyHost) return;
+      const baseData = getBestBaseData();
+      if (!baseData) return;
+
+      const selectedExamObj = state.exams.find((e) => e.id === state.selectedExamId);
+      const classTargetText = state.selectedClass ? `Lớp ${state.selectedClass}` : 'Tất cả lớp';
+      const submissions = filterAndSortSubmissionsLocal(baseData.submissions || [], {
+        examId: state.selectedExamId,
+        className: state.selectedClass,
+        searchText: state.searchText,
+        sortMode: state.sortMode,
+      });
+      const stats = computeLocalSubmissionStats(submissions);
+
+      let questionStats = [];
+      if (state.selectedExamId && !state.searchText && submissions.length > 0) {
+        const scopeKey = `${state.selectedExamId}::${state.selectedClass}`;
+        if (state.qStatsByScope[scopeKey]) {
+          questionStats = state.qStatsByScope[scopeKey];
+        } else if (!state.selectedClass) {
+          questionStats = baseData.questionStats || [];
+        }
+      }
 
       const renderSubmissionRows = () => {
         if (submissions.length === 0) {
@@ -850,55 +1267,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
         `;
       };
 
-      const classTargetText = state.selectedClass ? `Lớp ${state.selectedClass}` : 'Tất cả lớp';
-
-      container.innerHTML = `
-        <div class="card">
-          <div class="toolbar">
-            <div class="toolbar-group" style="flex:1;">
-              <select class="select" id="filter-exam" style="max-width:290px;">
-                <option value="">-- Tất cả bài thi --</option>
-                ${state.exams
-                  .map(
-                    (ex) =>
-                      `<option value="${escapeHtml(ex.id)}" ${state.selectedExamId === ex.id ? 'selected' : ''}>[${escapeHtml(ex.code)}] ${escapeHtml(ex.title)}</option>`
-                  )
-                  .join('')}
-              </select>
-
-              <select class="select" id="filter-class" style="max-width:160px;">
-                <option value="">Tất cả lớp</option>
-                ${classes
-                  .map(
-                    (cls) =>
-                      `<option value="${escapeHtml(cls)}" ${state.selectedClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
-                  )
-                  .join('')}
-              </select>
-
-              <select class="select" id="filter-sort" style="max-width:200px;">
-                <option value="class" ${state.sortMode === 'class' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; Tên</option>
-                <option value="time" ${state.sortMode === 'time' ? 'selected' : ''}>Sắp xếp: Mới nộp nhất</option>
-              </select>
-
-              <input class="input" id="filter-search" style="max-width:220px;" placeholder="Tìm tên học sinh, SBD..." value="${escapeHtml(state.searchText)}" />
-            </div>
-
-            <div class="toolbar-group">
-              ${
-                selectedExamObj
-                  ? `
-                  <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Lấy Bảng điểm ${escapeHtml(classTargetText)} (CSV)</button>
-                  <button type="button" class="btn btn-soft btn-sm" id="export-html-btn">Lưu toàn bộ bài làm ${escapeHtml(classTargetText)} (HTML)</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="export-detail-csv-btn">Chi tiết câu trả lời (CSV)</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">JSON</button>
-                `
-                  : `<span class="muted">Chọn 1 đề thi cụ thể ở ô đầu tiên để xuất bảng điểm &amp; bài làm cả lớp</span>`
-              }
-            </div>
-          </div>
-        </div>
-
+      bodyHost.innerHTML = `
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-label">Tổng bài làm</div>
@@ -963,57 +1332,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
         <div class="table-wrap">${renderSubmissionRows()}</div>
       `;
 
-      document.getElementById('filter-exam').addEventListener('change', (e) => {
-        state.selectedExamId = e.target.value;
-        state.selectedClass = '';
-        loadAndRenderSubmissionsTab(container);
-      });
-
-      document.getElementById('filter-class').addEventListener('change', (e) => {
-        state.selectedClass = e.target.value;
-        loadAndRenderSubmissionsTab(container);
-      });
-
-      document.getElementById('filter-sort').addEventListener('change', (e) => {
-        state.sortMode = e.target.value;
-        loadAndRenderSubmissionsTab(container);
-      });
-
-      let searchTimer = null;
-      document.getElementById('filter-search').addEventListener('input', (e) => {
-        state.searchText = e.target.value;
-        clearTimeout(searchTimer);
-        searchTimer = setTimeout(() => loadAndRenderSubmissionsTab(container), 250);
-      });
-
-      if (selectedExamObj) {
-        const cls = state.selectedClass;
-        const slug = cls ? `Lop_${cls}_` : '';
-        document.getElementById('export-csv-btn')?.addEventListener('click', () => {
-          downloadTeacherFile(buildExportUrl('csv', cls), `BangDiem_${slug}${selectedExamObj.code}.csv`).catch((err) =>
-            showToast(err.message, 'error')
-          );
-        });
-        document.getElementById('export-html-btn')?.addEventListener('click', () => {
-          downloadTeacherFile(buildExportUrl('html', cls), `ToanBoBaiLam_${slug}${selectedExamObj.code}.html`).catch(
-            (err) => showToast(err.message, 'error')
-          );
-        });
-        document.getElementById('export-detail-csv-btn')?.addEventListener('click', () => {
-          downloadTeacherFile(
-            buildExportUrl('detail-csv', cls),
-            `ChiTietBaiLam_${slug}${selectedExamObj.code}.csv`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
-        document.getElementById('export-json-btn')?.addEventListener('click', () => {
-          downloadTeacherFile(buildExportUrl('json', cls), `BaiLam_${slug}${selectedExamObj.code}.json`).catch((err) =>
-            showToast(err.message, 'error')
-          );
-        });
-      }
-
-      // Per-class group header quick export buttons
-      container.querySelectorAll('[data-cls-csv]').forEach((btn) => {
+      bodyHost.querySelectorAll('[data-cls-csv]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const [exId, exCode, clsName] = btn.dataset.clsCsv.split(':');
           downloadTeacherFile(
@@ -1023,7 +1342,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
         });
       });
 
-      container.querySelectorAll('[data-cls-html]').forEach((btn) => {
+      bodyHost.querySelectorAll('[data-cls-html]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const [exId, exCode, clsName] = btn.dataset.clsHtml.split(':');
           downloadTeacherFile(
@@ -1033,11 +1352,11 @@ Phạm Quốc Hưng | HS004" required></textarea>
         });
       });
 
-      container.querySelectorAll('[data-inspect-sub]').forEach((btn) => {
+      bodyHost.querySelectorAll('[data-inspect-sub]').forEach((btn) => {
         btn.addEventListener('click', () => openSubmissionInspector(btn.dataset.inspectSub));
       });
 
-      container.querySelectorAll('[data-save-sub-html]').forEach((btn) => {
+      bodyHost.querySelectorAll('[data-save-sub-html]').forEach((btn) => {
         btn.addEventListener('click', () => {
           downloadTeacherFile(
             `/api/teacher/submissions/${encodeURIComponent(btn.dataset.saveSubHtml)}/export?format=html`,
@@ -1046,7 +1365,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
         });
       });
 
-      container.querySelectorAll('[data-del-sub]').forEach((btn) => {
+      bodyHost.querySelectorAll('[data-del-sub]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const ok = await confirmDialog(
             'Xóa bài làm để cho học sinh thi lại?',
@@ -1060,13 +1379,149 @@ Phạm Quốc Hưng | HS004" required></textarea>
               method: 'DELETE',
               auth: true,
             });
+            invalidateExamCache();
+            invalidateSubmissionsCache();
             showToast('Đã xóa bài làm và mở khóa thi lại.', 'success');
-            loadAndRenderSubmissionsTab(container);
+            loadAndRenderSubmissionsTab(container, { force: true });
           } catch (err) {
             showToast(err.message, 'error');
           }
         });
       });
+    };
+
+    const paintSubmissionsScaffold = () => {
+      const baseData = getBestBaseData();
+      const classes = baseData?.classes || [];
+
+      container.innerHTML = `
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-group" style="flex:1;">
+              <select class="select" id="filter-exam" style="max-width:290px;">
+                <option value="">-- Tất cả bài thi --</option>
+                ${state.exams
+                  .map(
+                    (ex) =>
+                      `<option value="${escapeHtml(ex.id)}" ${state.selectedExamId === ex.id ? 'selected' : ''}>[${escapeHtml(ex.code)}] ${escapeHtml(ex.title)}</option>`
+                  )
+                  .join('')}
+              </select>
+
+              <select class="select" id="filter-class" style="max-width:160px;">
+                <option value="">Tất cả lớp</option>
+                ${classes
+                  .map(
+                    (cls) =>
+                      `<option value="${escapeHtml(cls)}" ${state.selectedClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
+                  )
+                  .join('')}
+              </select>
+
+              <select class="select" id="filter-sort" style="max-width:200px;">
+                <option value="class" ${state.sortMode === 'class' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; Tên</option>
+                <option value="time" ${state.sortMode === 'time' ? 'selected' : ''}>Sắp xếp: Mới nộp nhất</option>
+              </select>
+
+              <input class="input" id="filter-search" style="max-width:220px;" placeholder="Tìm tên học sinh, SBD..." value="${escapeHtml(state.searchText)}" />
+              <button type="button" class="btn btn-secondary btn-sm" id="refresh-subs-btn">Làm mới</button>
+            </div>
+
+            <div class="toolbar-group" id="subs-export-host"></div>
+          </div>
+        </div>
+        <div id="subs-body-host"></div>
+      `;
+
+      renderExportControls();
+      renderDynamicArea();
+
+      document.getElementById('filter-exam').addEventListener('change', async (e) => {
+        state.selectedExamId = e.target.value;
+        state.selectedClass = '';
+        renderExportControls();
+        if (getBestBaseData()) {
+          syncClassSelectOptions(getBestBaseData().classes);
+          renderDynamicArea();
+        }
+        try {
+          await fetchSubmissionsForExam(state.selectedExamId, false);
+          if (state.tab === 'submissions' && container.isConnected) {
+            syncClassSelectOptions(getBestBaseData()?.classes || []);
+            renderExportControls();
+            renderDynamicArea();
+          }
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      document.getElementById('filter-class').addEventListener('change', (e) => {
+        state.selectedClass = e.target.value;
+        renderExportControls();
+        renderDynamicArea();
+        refreshQuestionStatsForClass();
+      });
+
+      document.getElementById('filter-sort').addEventListener('change', (e) => {
+        state.sortMode = e.target.value;
+        renderDynamicArea();
+      });
+
+      document.getElementById('filter-search').addEventListener('input', (e) => {
+        state.searchText = e.target.value;
+        renderDynamicArea();
+      });
+
+      document.getElementById('refresh-subs-btn').addEventListener('click', () => {
+        invalidateSubmissionsCache(state.selectedExamId);
+        loadAndRenderSubmissionsTab(container, { force: true });
+      });
+    };
+
+    try {
+      const warmBase = getBestBaseData();
+      if (!force && state.exams.length > 0 && warmBase) {
+        paintSubmissionsScaffold();
+        if (state.selectedExamId && state.selectedClass) refreshQuestionStatsForClass();
+
+        const cachedExact = getCachedSubsEntry(state.selectedExamId);
+        const isStale = !cachedExact || Date.now() - cachedExact.fetchedAt >= TEACHER_CACHE_TTL_MS;
+        if (isStale) {
+          const prevCount = (warmBase.submissions || []).length;
+          const prevLatest = warmBase.submissions?.[0]?.submittedAt || '';
+          fetchSubmissionsForExam(state.selectedExamId, !cachedExact)
+            .then((fresh) => {
+              if (state.tab !== 'submissions' || !container.isConnected) return;
+              const freshLatest = fresh.submissions?.[0]?.submittedAt || '';
+              if (
+                !cachedExact ||
+                (fresh.submissions || []).length !== prevCount ||
+                freshLatest !== prevLatest ||
+                state.selectedExamId
+              ) {
+                syncClassSelectOptions(fresh.classes || []);
+                renderExportControls();
+                renderDynamicArea();
+              }
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (!force || !warmBase) {
+        container.innerHTML = `<div class="card empty-state">Đang tải danh sách bài làm...</div>`;
+      }
+
+      const tasks = [fetchSubmissionsForExam(state.selectedExamId, force)];
+      if (state.exams.length === 0) tasks.push(refreshExams(false));
+      await Promise.all(tasks);
+
+      if (state.tab === 'submissions' && container.isConnected) {
+        paintSubmissionsScaffold();
+        if (state.selectedExamId && state.selectedClass) refreshQuestionStatsForClass();
+      }
     } catch (err) {
       container.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
     }
