@@ -5,5 +5,5 @@
  *   khi đưa lên GitHub Pages / Cloudflare Pages để lưu toàn bộ dữ liệu vào Google Sheets.
  */
 export const APP_CONFIG = {
-    GAS_WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbzVg4Cxp2LZ1ZS9CtOylahK8k-Rl5LFnHlqLOjnkxydjzLhFrnz4Pu7qPy2pwBhkXj8Ew/exec',
+    GAS_WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbxTqiUpDdNrE8lXRE4-MqxFBcHFpaE74pMM0PCIRjW2tH453FdYimfS6fyck0-8Z8OmhA/exec',
 };

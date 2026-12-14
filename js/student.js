@@ -75,54 +75,83 @@ export async function renderStudentHome(app) {
   await loadOpenExams();
 }
 
+const EXAMS_LIST_CACHE_KEY = 'cache_public_exams_v1';
+
+function renderExamsGridHtml(exams) {
+  if (!exams || exams.length === 0) {
+    return `
+      <div class="card empty-state" style="grid-column:1/-1;">
+        Hiện chưa có bài thi nào đang mở. Em hãy chờ thầy/cô mở bài thi nhé!
+      </div>
+    `;
+  }
+
+  return exams
+    .map((ex) => {
+      const openClassBadges =
+        ex.allowedClasses && ex.allowedClasses.length > 0
+          ? `<span class="chip success">Lớp đang thi: ${ex.allowedClasses.map((c) => escapeHtml(c.name)).join(', ')}</span>`
+          : `<span class="chip warning">Chưa mở lớp nào vào thi</span>`;
+
+      return `
+        <div class="card exam-list-card" style="border-top-color:${escapeHtml(ex.themeColor)}">
+          <div>
+            <div class="meta-chips" style="margin-bottom:8px;">
+              <span class="chip primary">Mã: ${escapeHtml(ex.code)}</span>
+              ${ex.subject ? `<span class="chip">${escapeHtml(ex.subject)}</span>` : ''}
+              ${openClassBadges}
+            </div>
+            <h3>${escapeHtml(ex.title)}</h3>
+            ${ex.description ? `<p class="muted" style="margin:0 0 10px;">${escapeHtml(ex.description)}</p>` : ''}
+            <div class="meta-chips">
+              <span class="chip">${ex.questionCount} câu hỏi</span>
+              <span class="chip">${ex.totalPoints} điểm</span>
+              <span class="chip">${ex.durationMinutes > 0 ? `${ex.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
+            </div>
+          </div>
+          <div>
+            <a href="#/exam/${encodeURIComponent(ex.code)}" class="btn btn-primary" style="width:100%;background:${escapeHtml(ex.themeColor)};">
+              Chọn lớp &amp; Làm bài
+            </a>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 async function loadOpenExams() {
   const listEl = document.getElementById('open-exams-list');
   if (!listEl) return;
+
+  // Instant render from session cache (stale-while-revalidate)
+  let hadCache = false;
+  try {
+    const cachedRaw = sessionStorage.getItem(EXAMS_LIST_CACHE_KEY);
+    if (cachedRaw) {
+      const cached = JSON.parse(cachedRaw);
+      if (Array.isArray(cached)) {
+        listEl.innerHTML = renderExamsGridHtml(cached);
+        hadCache = true;
+      }
+    }
+  } catch {
+    // Ignore cache parse error
+  }
+
   try {
     const data = await apiRequest('/api/exams');
-    if (!data.exams || data.exams.length === 0) {
-      listEl.innerHTML = `
-        <div class="card empty-state" style="grid-column:1/-1;">
-          Hiện chưa có bài thi nào đang mở. Em hãy chờ thầy/cô mở bài thi nhé!
-        </div>
-      `;
-      return;
+    const exams = data.exams || [];
+    try {
+      sessionStorage.setItem(EXAMS_LIST_CACHE_KEY, JSON.stringify(exams));
+    } catch {
+      // Ignore storage quota
     }
-
-    listEl.innerHTML = data.exams
-      .map((ex) => {
-        const openClassBadges =
-          ex.allowedClasses && ex.allowedClasses.length > 0
-            ? `<span class="chip success">Lớp đang thi: ${ex.allowedClasses.map((c) => escapeHtml(c.name)).join(', ')}</span>`
-            : `<span class="chip warning">Chưa mở lớp nào vào thi</span>`;
-
-        return `
-          <div class="card exam-list-card" style="border-top-color:${escapeHtml(ex.themeColor)}">
-            <div>
-              <div class="meta-chips" style="margin-bottom:8px;">
-                <span class="chip primary">Mã: ${escapeHtml(ex.code)}</span>
-                ${ex.subject ? `<span class="chip">${escapeHtml(ex.subject)}</span>` : ''}
-                ${openClassBadges}
-              </div>
-              <h3>${escapeHtml(ex.title)}</h3>
-              ${ex.description ? `<p class="muted" style="margin:0 0 10px;">${escapeHtml(ex.description)}</p>` : ''}
-              <div class="meta-chips">
-                <span class="chip">${ex.questionCount} câu hỏi</span>
-                <span class="chip">${ex.totalPoints} điểm</span>
-                <span class="chip">${ex.durationMinutes > 0 ? `${ex.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
-              </div>
-            </div>
-            <div>
-              <a href="#/exam/${encodeURIComponent(ex.code)}" class="btn btn-primary" style="width:100%;background:${escapeHtml(ex.themeColor)};">
-                Chọn lớp &amp; Làm bài
-              </a>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+    listEl.innerHTML = renderExamsGridHtml(exams);
   } catch (err) {
-    listEl.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
+    if (!hadCache) {
+      listEl.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
+    }
   }
 }
 
@@ -152,6 +181,7 @@ export async function renderStudentExam(app, codeOrId) {
   }
 
   const { exam, allowedClasses } = payload;
+  const examFetchedAt = Date.now();
   let questions = payload.questions;
   applyThemeColor(exam.themeColor);
 
@@ -396,18 +426,22 @@ export async function renderStudentExam(app, codeOrId) {
 
     document.getElementById('start-exam-btn').addEventListener('click', async () => {
       if (!state.studentId) return;
-      try {
-        // Server double-check + receive fresh per-attempt shuffled questions & options
-        const fresh = await apiRequest(
-          `/api/exams/${encodeURIComponent(exam.code)}?studentId=${encodeURIComponent(state.studentId)}`
-        );
-        if (Array.isArray(fresh.questions)) {
-          questions = fresh.questions;
+      // Skip redundant network round-trip if exam roster & shuffled layout were just fetched < 20s ago
+      if (Date.now() - examFetchedAt >= 20000) {
+        const startBtn = document.getElementById('start-exam-btn');
+        if (startBtn) startBtn.disabled = true;
+        try {
+          const fresh = await apiRequest(
+            `/api/exams/${encodeURIComponent(exam.code)}?studentId=${encodeURIComponent(state.studentId)}`
+          );
+          if (Array.isArray(fresh.questions)) {
+            questions = fresh.questions;
+          }
+        } catch (err) {
+          showToast(err.message, 'error');
+          renderStudentExam(app, codeOrId);
+          return;
         }
-      } catch (err) {
-        showToast(err.message, 'error');
-        renderStudentExam(app, codeOrId);
-        return;
       }
       state.started = true;
       state.startedAt = new Date().toISOString();

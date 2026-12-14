@@ -1,5 +1,4 @@
 import { renderStudentHome, renderStudentExam, renderStudentResult } from './student.js';
-import { renderTeacherPortal } from './teacher.js';
 
 const appEl = document.getElementById('app');
 const topNavEl = document.getElementById('top-nav');
@@ -20,7 +19,7 @@ function updateNavMode(isTeacher) {
   }
 }
 
-function handleRoute() {
+async function handleRoute() {
   let route = '';
   if (window.location.hash) {
     route = window.location.hash.slice(1);
@@ -34,6 +33,8 @@ function handleRoute() {
   updateNavMode(isTeacher);
 
   if (isTeacher) {
+    // Lazy-load teacher bundle only when accessing Teacher Portal
+    const { renderTeacherPortal } = await import('./teacher.js');
     renderTeacherPortal(appEl);
     return;
   }
