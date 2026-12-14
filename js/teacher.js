@@ -76,7 +76,17 @@ function computeLocalSubmissionStats(rows) {
   };
 }
 
-function filterAndSortSubmissionsLocal(baseRows, { examId, className, searchText, sortMode }) {
+function buildSttLookupFromClasses(classes) {
+  const map = new Map();
+  (classes || []).forEach((cls) => {
+    (cls.students || []).forEach((stu, idx) => {
+      map.set(String(stu.id), idx + 1);
+    });
+  });
+  return map;
+}
+
+function filterAndSortSubmissionsLocal(baseRows, { examId, className, searchText, sortMode, sttLookup }) {
   const clsLower = String(className || '').trim().toLowerCase();
   const qLower = String(searchText || '').trim().toLowerCase();
   const filtered = baseRows.filter((r) => {
@@ -89,12 +99,25 @@ function filterAndSortSubmissionsLocal(baseRows, { examId, className, searchText
     return true;
   });
 
+  const getOrder = (r) => {
+    if (r.studentOrder !== null && r.studentOrder !== undefined) return Number(r.studentOrder);
+    if (sttLookup && r.studentId && sttLookup.has(String(r.studentId))) {
+      return sttLookup.get(String(r.studentId));
+    }
+    return 999999;
+  };
+
   filtered.sort((a, b) => {
     if (sortMode === 'time') {
       return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
     }
     const cmpCls = String(a.studentClass || '').localeCompare(String(b.studentClass || ''), 'vi');
     if (cmpCls !== 0) return cmpCls;
+    if (sortMode !== 'name') {
+      const sttA = getOrder(a);
+      const sttB = getOrder(b);
+      if (sttA !== sttB) return sttA - sttB;
+    }
     const cmpName = String(a.studentName || '').localeCompare(String(b.studentName || ''), 'vi');
     if (cmpName !== 0) return cmpName;
     return String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''));
@@ -1095,7 +1118,9 @@ Phạm Quốc Hưng | HS004" required></textarea>
       }
 
       exportHost.innerHTML = `
-        <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Lấy Bảng điểm ${escapeHtml(classTargetText)} (CSV)</button>
+        <button type="button" class="btn btn-primary btn-sm" id="export-stats-csv-btn">Thống kê điểm theo STT ${escapeHtml(classTargetText)} (CSV)</button>
+        <button type="button" class="btn btn-soft btn-sm" id="export-stats-html-btn">Thống kê điểm theo STT (In/HTML)</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Bảng điểm đã nộp (CSV)</button>
         <button type="button" class="btn btn-soft btn-sm" id="export-html-btn">Lưu toàn bộ bài làm ${escapeHtml(classTargetText)} (HTML)</button>
         <button type="button" class="btn btn-secondary btn-sm" id="export-detail-csv-btn">Chi tiết câu trả lời (CSV)</button>
         <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">JSON</button>
@@ -1109,6 +1134,18 @@ Phạm Quốc Hưng | HS004" required></textarea>
 
       const cls = state.selectedClass;
       const slug = cls ? `Lop_${cls}_` : '';
+      exportHost.querySelector('#export-stats-csv-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(
+          buildExportUrl('stats-csv', cls),
+          `ThongKeDiem_${slug}${selectedExamObj.code}.csv`
+        ).catch((err) => showToast(err.message, 'error'));
+      });
+      exportHost.querySelector('#export-stats-html-btn')?.addEventListener('click', () => {
+        downloadTeacherFile(
+          buildExportUrl('stats-html', cls),
+          `ThongKeDiem_${slug}${selectedExamObj.code}.html`
+        ).catch((err) => showToast(err.message, 'error'));
+      });
       exportHost.querySelector('#export-csv-btn')?.addEventListener('click', () => {
         downloadTeacherFile(buildExportUrl('csv', cls), `BangDiem_${slug}${selectedExamObj.code}.csv`).catch((err) =>
           showToast(err.message, 'error')
@@ -1154,11 +1191,13 @@ Phạm Quốc Hưng | HS004" required></textarea>
 
       const selectedExamObj = state.exams.find((e) => e.id === state.selectedExamId);
       const classTargetText = state.selectedClass ? `Lớp ${state.selectedClass}` : 'Tất cả lớp';
+      const sttLookup = buildSttLookupFromClasses(state.classes);
       const submissions = filterAndSortSubmissionsLocal(baseData.submissions || [], {
         examId: state.selectedExamId,
         className: state.selectedClass,
         searchText: state.searchText,
         sortMode: state.sortMode,
+        sttLookup,
       });
       const stats = computeLocalSubmissionStats(submissions);
 
@@ -1182,7 +1221,9 @@ Phạm Quốc Hưng | HS004" required></textarea>
 
         for (const s of submissions) {
           const clsLabel = s.studentClass || 'Chưa phân lớp';
-          if (state.sortMode === 'class' && clsLabel !== lastClassGroup) {
+          const stuStt =
+            s.studentOrder ?? (s.studentId && sttLookup.get(String(s.studentId))) ?? null;
+          if (state.sortMode !== 'time' && clsLabel !== lastClassGroup) {
             lastClassGroup = clsLabel;
             const groupCount = submissions.filter(
               (x) => (x.studentClass || 'Chưa phân lớp') === clsLabel
@@ -1191,14 +1232,16 @@ Phạm Quốc Hưng | HS004" required></textarea>
             const groupExamCode = selectedExamObj ? selectedExamObj.code : s.examCode;
             rowsHtml.push(`
               <tr class="class-group-header">
-                <td colspan="8">
+                <td colspan="9">
                   <div class="toolbar">
                     <span>Lớp ${escapeHtml(clsLabel)} — ${groupCount} bài làm</span>
                     ${
                       s.studentClass
                         ? `
                         <div class="toolbar-group">
-                          <button type="button" class="btn btn-secondary btn-sm" data-cls-csv="${escapeHtml(groupExamId)}:${escapeHtml(groupExamCode)}:${escapeHtml(s.studentClass)}">Lấy điểm Lớp ${escapeHtml(s.studentClass)} (CSV)</button>
+                          <button type="button" class="btn btn-primary btn-sm" data-cls-stats-csv="${escapeHtml(groupExamId)}:${escapeHtml(groupExamCode)}:${escapeHtml(s.studentClass)}">Thống kê điểm STT Lớp ${escapeHtml(s.studentClass)} (CSV)</button>
+                          <button type="button" class="btn btn-soft btn-sm" data-cls-stats-html="${escapeHtml(groupExamId)}:${escapeHtml(groupExamCode)}:${escapeHtml(s.studentClass)}">Thống kê STT (In/HTML)</button>
+                          <button type="button" class="btn btn-secondary btn-sm" data-cls-csv="${escapeHtml(groupExamId)}:${escapeHtml(groupExamCode)}:${escapeHtml(s.studentClass)}">Bảng điểm đã nộp (CSV)</button>
                           <button type="button" class="btn btn-soft btn-sm" data-cls-html="${escapeHtml(groupExamId)}:${escapeHtml(groupExamCode)}:${escapeHtml(s.studentClass)}">Lưu toàn bộ bài làm Lớp ${escapeHtml(s.studentClass)} (HTML)</button>
                         </div>
                       `
@@ -1212,6 +1255,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
 
           rowsHtml.push(`
             <tr>
+              <td>${stuStt !== null ? `<span class="chip">${stuStt}</span>` : '<span class="muted">—</span>'}</td>
               <td><strong>${escapeHtml(s.studentName)}</strong></td>
               <td>
                 <span class="chip">${escapeHtml(clsLabel)}</span>
@@ -1252,6 +1296,7 @@ Phạm Quốc Hưng | HS004" required></textarea>
           <table class="data-table">
             <thead>
               <tr>
+                <th style="width:54px;">STT</th>
                 <th>Học sinh</th>
                 <th>Lớp / SBD</th>
                 <th>Đề thi</th>
@@ -1331,6 +1376,26 @@ Phạm Quốc Hưng | HS004" required></textarea>
 
         <div class="table-wrap">${renderSubmissionRows()}</div>
       `;
+
+      bodyHost.querySelectorAll('[data-cls-stats-csv]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const [exId, exCode, clsName] = btn.dataset.clsStatsCsv.split(':');
+          downloadTeacherFile(
+            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=stats-csv&class=${encodeURIComponent(clsName)}`,
+            `ThongKeDiem_Lop_${clsName}_${exCode}.csv`
+          ).catch((err) => showToast(err.message, 'error'));
+        });
+      });
+
+      bodyHost.querySelectorAll('[data-cls-stats-html]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const [exId, exCode, clsName] = btn.dataset.clsStatsHtml.split(':');
+          downloadTeacherFile(
+            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=stats-html&class=${encodeURIComponent(clsName)}`,
+            `ThongKeDiem_Lop_${clsName}_${exCode}.html`
+          ).catch((err) => showToast(err.message, 'error'));
+        });
+      });
 
       bodyHost.querySelectorAll('[data-cls-csv]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1418,8 +1483,9 @@ Phạm Quốc Hưng | HS004" required></textarea>
                   .join('')}
               </select>
 
-              <select class="select" id="filter-sort" style="max-width:200px;">
-                <option value="class" ${state.sortMode === 'class' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; Tên</option>
+              <select class="select" id="filter-sort" style="max-width:220px;">
+                <option value="class" ${state.sortMode === 'class' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; STT</option>
+                <option value="name" ${state.sortMode === 'name' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; Tên</option>
                 <option value="time" ${state.sortMode === 'time' ? 'selected' : ''}>Sắp xếp: Mới nộp nhất</option>
               </select>
 
