@@ -1,5 +1,6 @@
-import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js';
-import { renderReviewItemsHtml } from './student.js';
+import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js?v=20261216d';
+import { renderReviewItemsHtml } from './student.js?v=20261216d';
+import { parseDocxExamBuffer, buildSampleDocxBytes } from './docx_import.js?v=20261216d';
 import {
   escapeHtml,
   formatDateTime,
@@ -9,19 +10,39 @@ import {
   openModal,
   closeModal,
   confirmDialog,
+  DEFAULT_THEME_COLOR,
+  resolveThemeColor,
   applyThemeColor,
+  withBusyButton,
   copyText,
   compressImageFileToDataUrl,
   isSafeImageUrl,
-} from './utils.js';
+  distributeExamTotalPoints,
+} from './utils.js?v=20261216d';
 
-const THEME_COLORS = ['#5e35b1', '#1a73e8', '#0f9d58', '#d93025', '#e65100', '#00838f'];
-const TEACHER_CACHE_TTL_MS = 20000;
-const TEACHER_CACHE_PREFIX = 'exam_tc_v1_';
+const THEME_COLORS = ['#0d9488', '#10b981', '#0284c7', '#d97706', '#e11d48', '#6366f1'];
+const TEACHER_CACHE_TTL_MS = 25000;
+const TEACHER_CACHE_PREFIX = 'exam_tc_v2_';
+const TEACHER_PERSIST_KEYS = new Set(['classes', 'exams', 'me_meta']);
+
+function invalidatePublicExamsCache() {
+  try {
+    localStorage.removeItem('cache_public_exams_v2');
+  } catch {}
+  try {
+    const toClear = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith('cache_public_exam_')) toClear.push(k);
+    }
+    toClear.forEach((k) => sessionStorage.removeItem(k));
+  } catch {}
+}
 
 function readTeacherCache(key) {
   try {
-    const raw = sessionStorage.getItem(`${TEACHER_CACHE_PREFIX}${key}`);
+    const store = TEACHER_PERSIST_KEYS.has(key) ? localStorage : sessionStorage;
+    const raw = store.getItem(`${TEACHER_CACHE_PREFIX}${key}`);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -30,7 +51,8 @@ function readTeacherCache(key) {
 
 function writeTeacherCache(key, data) {
   try {
-    sessionStorage.setItem(
+    const store = TEACHER_PERSIST_KEYS.has(key) ? localStorage : sessionStorage;
+    store.setItem(
       `${TEACHER_CACHE_PREFIX}${key}`,
       JSON.stringify({ fetchedAt: Date.now(), data })
     );
@@ -40,15 +62,19 @@ function writeTeacherCache(key, data) {
 }
 
 function clearTeacherCaches() {
-  try {
-    const keysToRemove = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith(TEACHER_CACHE_PREFIX)) keysToRemove.push(k);
+  for (const store of [sessionStorage, localStorage]) {
+    try {
+      const keysToRemove = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k && (k.startsWith(TEACHER_CACHE_PREFIX) || k.startsWith('exam_tc_v1_'))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => store.removeItem(k));
+    } catch {
+      // Ignore storage error
     }
-    keysToRemove.forEach((k) => sessionStorage.removeItem(k));
-  } catch {
-    // Ignore sessionStorage error
   }
 }
 
@@ -133,7 +159,7 @@ function filterAndSortSubmissionsLocal(baseRows, { examId, className, searchText
  * @param {HTMLElement} app
  */
 export async function renderTeacherPortal(app) {
-  applyThemeColor('#5e35b1');
+  applyThemeColor(DEFAULT_THEME_COLOR);
   document.body.classList.add('teacher-mode');
 
   const token = getTeacherToken();
@@ -142,18 +168,46 @@ export async function renderTeacherPortal(app) {
     return;
   }
 
+  const cachedMe = readTeacherCache('me_meta')?.data;
+  if (cachedMe && (readTeacherCache('classes') || readTeacherCache('exams'))) {
+    // Render workspace in 0ms from cached catalog while verifying session in background
+    renderTeacherWorkspace(app, cachedMe.serverUrls || [], cachedMe.spreadsheetUrl || '');
+    apiRequest('/api/teacher/me', { auth: true })
+      .then((me) => {
+        writeTeacherCache('me_meta', {
+          serverUrls: me.serverUrls || [],
+          spreadsheetUrl: me.spreadsheetUrl || '',
+        });
+      })
+      .catch((err) => {
+        if (err && err.status === 401) {
+          clearTeacherCaches();
+          setTeacherToken('');
+          renderTeacherLogin(app);
+        }
+      });
+    return;
+  }
+
   try {
     const me = await apiRequest('/api/teacher/me', { auth: true });
+    writeTeacherCache('me_meta', {
+      serverUrls: me.serverUrls || [],
+      spreadsheetUrl: me.spreadsheetUrl || '',
+    });
     renderTeacherWorkspace(app, me.serverUrls || [], me.spreadsheetUrl || '');
   } catch {
+    clearTeacherCaches();
     renderTeacherLogin(app);
   }
 }
 
 function renderTeacherLogin(app) {
+  applyThemeColor(DEFAULT_THEME_COLOR);
   app.innerHTML = `
     <div class="form-container" style="max-width:440px;margin-top:24px;">
       <div class="card form-header-card">
+        <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
         <h1 class="exam-title" style="font-size:22px;">Đăng nhập Giáo viên</h1>
         <form id="teacher-login-form" style="display:flex;flex-direction:column;gap:14px;margin-top:12px;">
           <div class="field">
@@ -161,7 +215,7 @@ function renderTeacherLogin(app) {
             <input id="teacher-pin-input" type="password" class="input" placeholder="Nhập mã PIN" autocomplete="current-password" required />
             <small class="muted">PIN mặc định: 123456</small>
           </div>
-          <button type="submit" class="btn btn-primary btn-lg">Đăng nhập</button>
+          <button type="submit" class="btn btn-primary btn-lg" id="teacher-login-btn">Đăng nhập</button>
         </form>
       </div>
     </div>
@@ -170,19 +224,31 @@ function renderTeacherLogin(app) {
   const input = document.getElementById('teacher-pin-input');
   input?.focus();
 
-  document.getElementById('teacher-login-form').addEventListener('submit', async (e) => {
+  const loginForm = document.getElementById('teacher-login-form');
+  const loginBtn = document.getElementById('teacher-login-btn');
+  loginForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    try {
-      const data = await apiRequest('/api/teacher/login', {
-        method: 'POST',
-        body: { pin: input.value },
-      });
-      setTeacherToken(data.token);
-      showToast('Đăng nhập giáo viên thành công!', 'success');
-      renderTeacherWorkspace(app, data.serverUrls || [], data.spreadsheetUrl || '');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+    withBusyButton(
+      loginBtn,
+      async () => {
+        try {
+          const data = await apiRequest('/api/teacher/login', {
+            method: 'POST',
+            body: { pin: input.value },
+          });
+          setTeacherToken(data.token);
+          writeTeacherCache('me_meta', {
+            serverUrls: data.serverUrls || [],
+            spreadsheetUrl: data.spreadsheetUrl || '',
+          });
+          showToast('Đăng nhập giáo viên thành công!', 'success');
+          renderTeacherWorkspace(app, data.serverUrls || [], data.spreadsheetUrl || '');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      },
+      'Đang đăng nhập...'
+    );
   });
 }
 
@@ -212,10 +278,12 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
   function invalidateClassCache() {
     state.classesFetchedAt = 0;
+    invalidatePublicExamsCache();
   }
 
   function invalidateExamCache() {
     state.examsFetchedAt = 0;
+    invalidatePublicExamsCache();
   }
 
   function invalidateSubmissionsCache(examId = '') {
@@ -338,28 +406,33 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       return;
     }
 
+    applyThemeColor(DEFAULT_THEME_COLOR);
     const examCountBadge = state.exams.length > 0 ? `<span class="tab-badge">${state.exams.length} đề</span>` : '';
     const classCountBadge = state.classes.length > 0 ? `<span class="tab-badge">${state.classes.length} lớp</span>` : '';
 
     app.innerHTML = `
       <div class="wide-container">
         <div class="card teacher-hero-bar">
-          <h1 style="margin:0;font-size:22px;">Không gian Giáo viên</h1>
+          <div>
+            <div class="school-header-title" style="margin-bottom:2px;">Trường Tiểu học Hùng Vương</div>
+            <h1 style="margin:0;font-size:22px;">Không gian Quản trị Giáo viên</h1>
+          </div>
           <div class="toolbar-group">
             <button type="button" class="btn btn-primary" id="new-exam-btn">+ Tạo đề thi mới</button>
-            <a href="#/" class="btn btn-secondary">Trang Học sinh</a>
-            <button type="button" class="btn btn-secondary" id="teacher-logout-btn">Đăng xuất</button>
+            <button type="button" class="btn btn-soft" id="upload-docx-hero-btn">Upload đề (.docx)</button>
+            <a href="#/" class="btn btn-back">Trang Học sinh</a>
+            <button type="button" class="btn btn-exit" id="teacher-logout-btn">Đăng xuất</button>
           </div>
         </div>
 
-        <div class="teacher-tabs" role="tablist">
+        <nav class="teacher-tabs" role="tablist" aria-label="Menu chức năng Giáo viên">
           <button type="button" class="tab-btn ${state.tab === 'exams' ? 'active' : ''}" data-tab="exams">Mở lớp &amp; Đề thi ${examCountBadge}</button>
           <button type="button" class="tab-btn ${state.tab === 'classes' ? 'active' : ''}" data-tab="classes">Lớp &amp; Học sinh ${classCountBadge}</button>
           <button type="button" class="tab-btn ${state.tab === 'submissions' ? 'active' : ''}" data-tab="submissions">Điểm &amp; Thống kê</button>
           <button type="button" class="tab-btn ${state.tab === 'settings' ? 'active' : ''}" data-tab="settings">Cài đặt &amp; Chia sẻ</button>
-        </div>
+        </nav>
 
-        <div id="teacher-tab-body"></div>
+        <div id="teacher-tab-body" class="teacher-tab-stack"></div>
       </div>
     `;
 
@@ -368,13 +441,27 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       renderShell();
     });
 
-    document.getElementById('teacher-logout-btn').addEventListener('click', async () => {
-      await apiRequest('/api/teacher/logout', { method: 'POST', auth: true }).catch(() => {});
-      clearTeacherCaches();
-      setTeacherToken('');
-      showToast('Đã đăng xuất.', 'info');
-      renderTeacherLogin(app);
+    document.getElementById('upload-docx-hero-btn').addEventListener('click', () => {
+      openDocxImportModal((importedExam) => {
+        state.editingExam = importedExam;
+        renderShell();
+      });
     });
+
+    const logoutBtn = document.getElementById('teacher-logout-btn');
+    logoutBtn.addEventListener('click', () =>
+      withBusyButton(
+        logoutBtn,
+        async () => {
+          await apiRequest('/api/teacher/logout', { method: 'POST', auth: true }).catch(() => {});
+          clearTeacherCaches();
+          setTeacherToken('');
+          showToast('Đã đăng xuất.', 'info');
+          renderTeacherLogin(app);
+        },
+        'Đang thoát...'
+      )
+    );
 
     app.querySelectorAll('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -398,27 +485,36 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
   /**
    * Quick bar allowing the teacher to open/close which class is currently taking the exam.
    */
-  function renderActiveClassQuickBar(classes) {
+  function renderActiveClassQuickBar(classes, { zoneLabel = 'Khu vực 1', toneClass = '' } = {}) {
     if (!classes || classes.length === 0) {
       return `
-        <div class="card" style="background:var(--warning-bg);border-color:#f9ab00;">
-          <div class="toolbar">
-            <div><strong>Chưa có lớp học nào.</strong> Thêm lớp và danh sách học sinh để bắt đầu tổ chức thi.</div>
+        <section class="teacher-section teacher-section--amber">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">${escapeHtml(zoneLabel)}</span>
+              <span>Mở lớp vào thi</span>
+            </h2>
             ${
               state.tab !== 'classes'
                 ? `<button type="button" class="btn btn-primary btn-sm" data-goto-classes>+ Quản lý Lớp &amp; HS</button>`
                 : ''
             }
           </div>
-        </div>
+          <div class="teacher-section-body">
+            <strong>Chưa có lớp học nào.</strong> Thêm lớp và danh sách học sinh để bắt đầu tổ chức thi.
+          </div>
+        </section>
       `;
     }
     const openNames = classes.filter((c) => c.isOpenForExam).map((c) => c.name);
     return `
-      <div class="card">
-        <div class="toolbar" style="margin-bottom:12px;">
+      <section class="teacher-section ${toneClass}">
+        <div class="teacher-section-head">
           <div class="toolbar-group">
-            <strong>1. Mở lớp vào thi</strong>
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">${escapeHtml(zoneLabel)}</span>
+              <span>Điều khiển Mở Lớp vào thi</span>
+            </h2>
             ${
               openNames.length > 0
                 ? `<span class="chip success">Đang mở: ${openNames.map(escapeHtml).join(', ')}</span>`
@@ -427,35 +523,39 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
           </div>
           ${
             state.tab !== 'classes'
-              ? `<button type="button" class="btn btn-secondary btn-sm" data-goto-classes>Quản lý Lớp &amp; HS</button>`
+              ? `<button type="button" class="btn btn-back btn-sm" data-goto-classes>Quản lý Lớp &amp; HS →</button>`
               : ''
           }
         </div>
-        <div class="class-quick-grid">
-          ${classes
-            .map(
-              (c) => `
-              <div class="class-quick-tile ${c.isOpenForExam ? 'is-open' : ''}">
-                <div class="class-quick-tile-head">
-                  <strong>Lớp ${escapeHtml(c.name)}</strong>
-                  <span class="chip">${c.studentCount} HS</span>
+        <div class="teacher-section-body">
+          <div class="class-quick-grid">
+            ${classes
+              .map(
+                (c) => `
+                <div class="class-quick-tile ${c.isOpenForExam ? 'is-open' : ''}">
+                  <div class="class-quick-tile-head">
+                    <strong>Lớp ${escapeHtml(c.name)}</strong>
+                    <span class="chip">Khối ${c.grade} • ${c.studentCount} HS</span>
+                  </div>
+                  <div class="class-quick-tile-actions">
+                    <button type="button" class="btn btn-sm ${
+                      c.isOpenForExam ? 'btn-primary' : 'btn-soft'
+                    }" data-quick-exclusive="${escapeHtml(c.id)}">
+                      ${c.isOpenForExam ? 'Đang mở' : 'Chỉ mở lớp này'}
+                    </button>
+                    <button type="button" class="btn btn-sm ${
+                      c.isOpenForExam ? 'btn-exit' : 'btn-secondary'
+                    }" data-quick-toggle="${escapeHtml(c.id)}">
+                      ${c.isOpenForExam ? 'Khóa' : 'Mở thêm'}
+                    </button>
+                  </div>
                 </div>
-                <div class="class-quick-tile-actions">
-                  <button type="button" class="btn btn-sm ${
-                    c.isOpenForExam ? 'btn-primary' : 'btn-soft'
-                  }" data-quick-exclusive="${escapeHtml(c.id)}">
-                    ${c.isOpenForExam ? 'Đang mở' : 'Chỉ mở lớp này'}
-                  </button>
-                  <button type="button" class="btn btn-secondary btn-sm" data-quick-toggle="${escapeHtml(c.id)}">
-                    ${c.isOpenForExam ? 'Khóa' : 'Mở thêm'}
-                  </button>
-                </div>
-              </div>
-            `
-            )
-            .join('')}
+              `
+              )
+              .join('')}
+          </div>
         </div>
-      </div>
+      </section>
     `;
   }
 
@@ -467,37 +567,49 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       });
     });
     container.querySelectorAll('[data-quick-exclusive]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        try {
-          await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.quickExclusive)}/toggle`, {
-            method: 'PATCH',
-            body: { isOpenForExam: true, exclusive: true },
-            auth: true,
-          });
-          invalidateClassCache();
-          showToast('Đã chuyển lớp được phép vào thi!', 'success');
-          reloadFn();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
+      btn.addEventListener('click', () =>
+        withBusyButton(
+          btn,
+          async () => {
+            try {
+              await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.quickExclusive)}/toggle`, {
+                method: 'PATCH',
+                body: { isOpenForExam: true, exclusive: true },
+                auth: true,
+              });
+              invalidateClassCache();
+              showToast('Đã chuyển lớp được phép vào thi!', 'success');
+              await reloadFn();
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          },
+          'Đang mở...'
+        )
+      );
     });
 
     container.querySelectorAll('[data-quick-toggle]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        try {
-          await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.quickToggle)}/toggle`, {
-            method: 'PATCH',
-            body: {},
-            auth: true,
-          });
-          invalidateClassCache();
-          showToast('Đã cập nhật trạng thái lớp.', 'success');
-          reloadFn();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      });
+      btn.addEventListener('click', () =>
+        withBusyButton(
+          btn,
+          async () => {
+            try {
+              await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.quickToggle)}/toggle`, {
+                method: 'PATCH',
+                body: {},
+                auth: true,
+              });
+              invalidateClassCache();
+              showToast('Đã cập nhật trạng thái lớp.', 'success');
+              await reloadFn();
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          },
+          'Đang lưu...'
+        )
+      );
     });
   }
 
@@ -510,128 +622,198 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       if (state.exams.length === 0) {
         container.innerHTML = `
           ${quickBarHtml}
-          <div class="card empty-state">
-            <p>Chưa có đề thi nào.</p>
-            <button type="button" class="btn btn-primary" id="empty-create-btn">+ Tạo đề thi đầu tiên</button>
-          </div>
+          <section class="teacher-section teacher-section--ocean">
+            <div class="teacher-section-head">
+              <h2 class="teacher-section-title">
+                <span class="section-zone-badge">Khu vực 2</span>
+                <span>Danh sách Đề thi</span>
+              </h2>
+            </div>
+            <div class="teacher-section-body empty-state">
+              <p>Chưa có đề thi nào.</p>
+              <div class="toolbar-group" style="justify-content:center;">
+                <button type="button" class="btn btn-primary" id="empty-create-btn">+ Tạo đề thi đầu tiên</button>
+                <button type="button" class="btn btn-soft" id="empty-upload-docx-btn">Upload đề từ Word (.docx)</button>
+              </div>
+            </div>
+          </section>
         `;
         bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container, { force: true }));
         document.getElementById('empty-create-btn')?.addEventListener('click', () => {
           state.editingExam = createBlankExam();
           renderShell();
         });
+        document.getElementById('empty-upload-docx-btn')?.addEventListener('click', () => {
+          openDocxImportModal((importedExam) => {
+            state.editingExam = importedExam;
+            renderShell();
+          });
+        });
         return;
       }
 
       container.innerHTML = `
         ${quickBarHtml}
-        <div class="card">
-          <div class="toolbar">
-            <strong>2. Danh sách Đề thi (${state.exams.length} đề)</strong>
+        <section class="teacher-section teacher-section--ocean">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 2</span>
+              <span>Quản lý Danh sách Đề thi (${state.exams.length} đề)</span>
+            </h2>
             <div class="toolbar-group">
               <button type="button" class="btn btn-secondary btn-sm" id="refresh-exams-btn">Làm mới</button>
+              <button type="button" class="btn btn-soft btn-sm" id="inline-upload-docx-btn">Upload đề (.docx)</button>
               <button type="button" class="btn btn-primary btn-sm" id="inline-create-exam-btn">+ Tạo đề thi mới</button>
             </div>
           </div>
-        </div>
-        <div class="exam-cards-list">
-          ${state.exams
-            .map((ex) => {
-              const scopeLabel =
-                ex.allowedClassMode === 'selected'
-                  ? ex.allowedClassIds.length > 0
-                    ? `Chỉ lớp: ${ex.allowedClassIds.map((cid) => classMap.get(cid)?.name || cid).join(', ')}`
-                    : 'Chưa chọn lớp'
-                  : 'Theo lớp đang mở';
-              const shuffleLabel =
-                ex.shuffleQuestions && ex.shuffleOptions
-                  ? 'Xáo câu & đáp án'
-                  : ex.shuffleQuestions
-                  ? 'Xáo câu hỏi'
-                  : ex.shuffleOptions
-                  ? 'Xáo đáp án'
-                  : 'Thứ tự cố định';
+          <div class="teacher-section-body">
+            <div class="exam-cards-list">
+              ${state.exams
+                .map((ex) => {
+                  const accentColor = resolveThemeColor(ex.themeColor);
+                  const scopeLabel =
+                    ex.allowedClassMode === 'selected'
+                      ? ex.allowedClassIds.length > 0
+                        ? `Chỉ lớp: ${ex.allowedClassIds.map((cid) => classMap.get(cid)?.name || cid).join(', ')}`
+                        : 'Chưa chọn lớp'
+                      : 'Theo lớp đang mở';
+                  const shuffleLabel =
+                    ex.shuffleQuestions && ex.shuffleOptions
+                      ? 'Xáo câu & đáp án'
+                      : ex.shuffleQuestions
+                      ? 'Xáo câu hỏi'
+                      : ex.shuffleOptions
+                      ? 'Xáo đáp án'
+                      : 'Thứ tự cố định';
 
-              return `
-                <div class="card exam-manage-card ${ex.isActive ? '' : 'is-closed'}">
-                  <div class="exam-manage-head">
-                    <div>
-                      <div style="font-size:17px;font-weight:700;margin-bottom:6px;">${escapeHtml(ex.title)}</div>
-                      <div class="meta-chips">
-                        <span class="chip primary">Mã: ${escapeHtml(ex.code)}</span>
-                        ${
-                          ex.isActive
-                            ? '<span class="chip success">Đang mở</span>'
-                            : '<span class="chip danger">Đã đóng</span>'
-                        }
-                        ${ex.subject ? `<span class="chip">${escapeHtml(ex.subject)}</span>` : ''}
-                        <span class="chip">${ex.questionCount} câu • ${ex.totalPoints}đ</span>
-                        <span class="chip">${ex.durationMinutes > 0 ? `${ex.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
-                        <span class="chip">${escapeHtml(scopeLabel)}</span>
-                        <span class="chip">${shuffleLabel}</span>
+                  return `
+                    <div class="card exam-manage-card ${ex.isActive ? '' : 'is-closed'}" style="${ex.isActive ? `border-left-color:${escapeHtml(accentColor)};` : ''}">
+                      <div class="exam-manage-head">
+                        <div>
+                          <div style="font-size:17px;font-weight:700;margin-bottom:6px;">${escapeHtml(ex.title)}</div>
+                          <div class="meta-chips">
+                            <span class="chip primary">Mã: ${escapeHtml(ex.code)}</span>
+                            ${
+                              ex.isActive
+                                ? '<span class="chip success">Đang mở</span>'
+                                : '<span class="chip danger">Đã đóng</span>'
+                            }
+                            ${ex.subject ? `<span class="chip">${escapeHtml(ex.subject)}</span>` : ''}
+                            <span class="chip">${ex.questionCount} câu • ${ex.totalPoints}đ</span>
+                            <span class="chip">${ex.durationMinutes > 0 ? `${ex.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
+                            <span class="chip">${escapeHtml(scopeLabel)}</span>
+                            <span class="chip">${shuffleLabel}</span>
+                            ${
+                              ex.allowMultipleAttempts
+                                ? '<span class="chip info">Cho phép: Thi nhiều lần</span>'
+                                : '<span class="chip warning">Giới hạn: Chỉ thi 1 lần</span>'
+                            }
+                          </div>
+                        </div>
+                        <div class="meta-chips">
+                          <span class="chip info"><strong>${ex.submissionCount ?? 0}</strong>&nbsp;bài nộp</span>
+                          ${
+                            ex.avgScore10 !== null
+                              ? `<span class="chip success">TB:&nbsp;<strong>${ex.avgScore10}</strong>/10</span>`
+                              : ''
+                          }
+                        </div>
+                      </div>
+                      <div class="exam-manage-actions">
+                        <div class="exam-action-zone">
+                          <button type="button" class="btn btn-primary btn-sm" data-copy-link="${escapeHtml(ex.code)}">Copy link thi</button>
+                          <button type="button" class="btn btn-soft btn-sm" data-view-subs="${escapeHtml(ex.id)}">Xem bài &amp; Thống kê</button>
+                          <button type="button" class="btn btn-secondary btn-sm" data-quick-xlsx="${escapeHtml(ex.id)}" data-exam-code="${escapeHtml(ex.code)}">Xuất Excel (.xlsx)</button>
+                          <button type="button" class="btn btn-secondary btn-sm" data-quick-stats-csv="${escapeHtml(ex.id)}" data-exam-code="${escapeHtml(ex.code)}">Thống kê (CSV)</button>
+                        </div>
+                        <div class="exam-action-zone exam-action-zone--manage">
+                          <button type="button" class="btn btn-secondary btn-sm" data-edit-exam="${escapeHtml(ex.id)}">Sửa đề</button>
+                          <button type="button" class="btn btn-sm ${
+                            ex.allowMultipleAttempts ? 'btn-soft' : 'btn-secondary'
+                          }" data-toggle-attempts="${escapeHtml(ex.id)}" data-cur-multi="${
+                    ex.allowMultipleAttempts ? '1' : '0'
+                  }" title="Chuyển chế độ học sinh thi 1 lần hoặc thi nhiều lần">${
+                    ex.allowMultipleAttempts ? 'Đổi: Chỉ thi 1 lần' : 'Đổi: Thi nhiều lần'
+                  }</button>
+                          <button type="button" class="btn btn-sm ${ex.isActive ? 'btn-exit' : 'btn-soft'}" data-toggle-exam="${escapeHtml(ex.id)}">${
+                    ex.isActive ? 'Đóng đề' : 'Mở đề'
+                  }</button>
+                          <button type="button" class="btn btn-secondary btn-sm" data-dup-exam="${escapeHtml(ex.id)}">Nhân bản</button>
+                          <button type="button" class="btn btn-danger btn-sm" data-del-exam="${escapeHtml(ex.id)}" data-del-title="${escapeHtml(ex.title)}">Xóa</button>
+                        </div>
                       </div>
                     </div>
-                    <div class="meta-chips">
-                      <span class="chip info"><strong>${ex.submissionCount ?? 0}</strong>&nbsp;bài nộp</span>
-                      ${
-                        ex.avgScore10 !== null
-                          ? `<span class="chip success">TB:&nbsp;<strong>${ex.avgScore10}</strong>/10</span>`
-                          : ''
-                      }
-                    </div>
-                  </div>
-                  <div class="exam-manage-actions">
-                    <div class="toolbar-group">
-                      <button type="button" class="btn btn-primary btn-sm" data-copy-link="${escapeHtml(ex.code)}">Copy link thi</button>
-                      <button type="button" class="btn btn-soft btn-sm" data-view-subs="${escapeHtml(ex.id)}">Xem bài &amp; Thống kê</button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-quick-xlsx="${escapeHtml(ex.id)}" data-exam-code="${escapeHtml(ex.code)}">Xuất Excel (.xlsx)</button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-quick-stats-csv="${escapeHtml(ex.id)}" data-exam-code="${escapeHtml(ex.code)}">Thống kê (CSV)</button>
-                    </div>
-                    <div class="toolbar-group">
-                      <button type="button" class="btn btn-secondary btn-sm" data-edit-exam="${escapeHtml(ex.id)}">Sửa đề</button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-toggle-exam="${escapeHtml(ex.id)}">${
-                ex.isActive ? 'Đóng đề' : 'Mở đề'
-              }</button>
-                      <button type="button" class="btn btn-secondary btn-sm" data-dup-exam="${escapeHtml(ex.id)}">Nhân bản</button>
-                      <button type="button" class="btn btn-danger btn-sm" data-del-exam="${escapeHtml(ex.id)}" data-del-title="${escapeHtml(ex.title)}">Xóa</button>
-                    </div>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        </section>
       `;
 
       bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container, { force: true }));
 
-      document.getElementById('refresh-exams-btn')?.addEventListener('click', () => {
-        invalidateExamCache();
-        invalidateClassCache();
-        loadAndRenderExamsTab(container, { force: true });
-      });
+      const refreshExamsBtn = document.getElementById('refresh-exams-btn');
+      refreshExamsBtn?.addEventListener('click', () =>
+        withBusyButton(
+          refreshExamsBtn,
+          async () => {
+            invalidateExamCache();
+            invalidateClassCache();
+            await loadAndRenderExamsTab(container, { force: true });
+          },
+          'Đang tải...'
+        )
+      );
 
       document.getElementById('inline-create-exam-btn')?.addEventListener('click', () => {
         state.editingExam = createBlankExam();
         renderShell();
       });
 
-      container.querySelectorAll('[data-quick-xlsx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(btn.dataset.quickXlsx)}/export?format=xlsx`,
-            `KetQua_${btn.dataset.examCode}.xlsx`
-          ).catch((err) => showToast(err.message, 'error'));
+      document.getElementById('inline-upload-docx-btn')?.addEventListener('click', () => {
+        openDocxImportModal((importedExam) => {
+          state.editingExam = importedExam;
+          renderShell();
         });
       });
 
+      container.querySelectorAll('[data-quick-xlsx]').forEach((btn) => {
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                await downloadTeacherFile(
+                  `/api/teacher/exams/${encodeURIComponent(btn.dataset.quickXlsx)}/export?format=xlsx`,
+                  `KetQua_${btn.dataset.examCode}.xlsx`
+                );
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xuất...'
+          )
+        );
+      });
+
       container.querySelectorAll('[data-quick-stats-csv]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(btn.dataset.quickStatsCsv)}/export?format=stats-csv`,
-            `ThongKeDiem_${btn.dataset.examCode}.csv`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                await downloadTeacherFile(
+                  `/api/teacher/exams/${encodeURIComponent(btn.dataset.quickStatsCsv)}/export?format=stats-csv`,
+                  `ThongKeDiem_${btn.dataset.examCode}.csv`
+                );
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xuất...'
+          )
+        );
       });
 
       container.querySelectorAll('[data-copy-link]').forEach((btn) => {
@@ -652,55 +834,103 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       });
 
       container.querySelectorAll('[data-edit-exam]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          try {
-            const detail = await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.editExam)}`, {
-              auth: true,
-            });
-            state.editingExam = { ...detail.exam, questions: detail.questions };
-            renderShell();
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
-        });
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                const detail = await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.editExam)}`, {
+                  auth: true,
+                });
+                state.editingExam = { ...detail.exam, questions: detail.questions };
+                renderShell();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang mở...'
+          )
+        );
+      });
+
+      container.querySelectorAll('[data-toggle-attempts]').forEach((btn) => {
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              const nextMulti = btn.dataset.curMulti !== '1';
+              try {
+                await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.toggleAttempts)}/toggle`, {
+                  method: 'PATCH',
+                  body: { allowMultipleAttempts: nextMulti },
+                  auth: true,
+                });
+                invalidateExamCache();
+                showToast(
+                  nextMulti
+                    ? 'Đã chuyển sang chế độ: Cho phép học sinh làm nhiều lần!'
+                    : 'Đã chuyển sang chế độ: Mỗi học sinh chỉ được làm 1 lần!',
+                  'success'
+                );
+                await loadAndRenderExamsTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang lưu...'
+          )
+        );
       });
 
       container.querySelectorAll('[data-toggle-exam]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          try {
-            await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.toggleExam)}/toggle`, {
-              method: 'PATCH',
-              body: {},
-              auth: true,
-            });
-            invalidateExamCache();
-            showToast('Đã cập nhật trạng thái đề thi.', 'success');
-            loadAndRenderExamsTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
-        });
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.toggleExam)}/toggle`, {
+                  method: 'PATCH',
+                  body: {},
+                  auth: true,
+                });
+                invalidateExamCache();
+                showToast('Đã cập nhật trạng thái đề thi.', 'success');
+                await loadAndRenderExamsTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang lưu...'
+          )
+        );
       });
 
       container.querySelectorAll('[data-dup-exam]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          try {
-            const res = await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.dupExam)}/duplicate`, {
-              method: 'POST',
-              body: {},
-              auth: true,
-            });
-            invalidateExamCache();
-            showToast(`Đã nhân bản thành mã đề ${res.code}`, 'success');
-            loadAndRenderExamsTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
-        });
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                const res = await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.dupExam)}/duplicate`, {
+                  method: 'POST',
+                  body: {},
+                  auth: true,
+                });
+                invalidateExamCache();
+                showToast(`Đã nhân bản thành mã đề ${res.code}`, 'success');
+                await loadAndRenderExamsTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang nhân bản...'
+          )
+        );
       });
 
       container.querySelectorAll('[data-del-exam]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const ok = await confirmDialog(
             'Xóa đề thi?',
             `Xóa đề "${btn.dataset.delTitle}" sẽ xóa toàn bộ câu hỏi và bài làm đã lưu của đề này.`,
@@ -708,19 +938,25 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             true
           );
           if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.delExam)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            if (state.selectedExamId === btn.dataset.delExam) state.selectedExamId = '';
-            invalidateExamCache();
-            invalidateSubmissionsCache(btn.dataset.delExam);
-            showToast('Đã xóa đề thi.', 'success');
-            loadAndRenderExamsTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          await withBusyButton(
+            btn,
+            async () => {
+              try {
+                await apiRequest(`/api/teacher/exams/${encodeURIComponent(btn.dataset.delExam)}`, {
+                  method: 'DELETE',
+                  auth: true,
+                });
+                if (state.selectedExamId === btn.dataset.delExam) state.selectedExamId = '';
+                invalidateExamCache();
+                invalidateSubmissionsCache(btn.dataset.delExam);
+                showToast('Đã xóa đề thi.', 'success');
+                await loadAndRenderExamsTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xóa...'
+          );
         });
       });
     };
@@ -761,14 +997,19 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
   }
 
   async function loadAndRenderClassesTab(container, { force = false } = {}) {
-    const renderClassesDynamic = (listHost) => {
+    const renderClassesDynamic = (quickHost, listHost) => {
       const classes = state.classes;
       const qLower = state.classSearchText.trim().toLowerCase();
-      const quickBarHtml = renderActiveClassQuickBar(classes);
+      if (quickHost) {
+        quickHost.innerHTML = renderActiveClassQuickBar(classes, {
+          zoneLabel: 'Khu vực 2',
+          toneClass: 'teacher-section--ocean',
+        });
+        bindQuickClassBarEvents(quickHost, () => loadAndRenderClassesTab(container, { force: true }));
+      }
 
       if (classes.length === 0) {
-        listHost.innerHTML = `${quickBarHtml}<div class="card empty-state">Chưa có lớp nào. Hãy thêm lớp ở khung phía trên.</div>`;
-        bindQuickClassBarEvents(listHost, () => loadAndRenderClassesTab(container, { force: true }));
+        listHost.innerHTML = `<div class="empty-state">Chưa có lớp nào. Hãy thêm lớp ở Khu vực 1 phía trên.</div>`;
         return;
       }
 
@@ -777,7 +1018,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       }
 
       const classPillsHtml = `
-        <div class="class-filter-pills" style="margin-bottom:12px;">
+        <div class="class-filter-pills" style="margin-bottom:14px;">
           <button type="button" class="filter-pill-btn ${!state.classFilterId ? 'active' : ''}" data-cls-pill="">
             Tất cả lớp (${classes.length})
           </button>
@@ -809,7 +1050,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         }
 
         cards.push(`
-          <div class="card">
+          <div class="card" style="border-left:5px solid ${cls.isOpenForExam ? 'var(--theme-color)' : '#94a3b8'};">
             <div class="toolbar" style="margin-bottom:12px;">
               <div class="toolbar-group">
                 <h3 style="margin:0;">Lớp ${escapeHtml(cls.name)}</h3>
@@ -823,8 +1064,8 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
               </div>
               <div class="toolbar-group">
                 <button type="button" class="btn btn-primary btn-sm" data-add-students="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">+ Thêm / Dán HS</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-quick-exclusive="${escapeHtml(cls.id)}">Chỉ mở lớp này</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-quick-toggle="${escapeHtml(cls.id)}">${cls.isOpenForExam ? 'Khóa' : 'Mở thêm'}</button>
+                <button type="button" class="btn btn-soft btn-sm" data-quick-exclusive="${escapeHtml(cls.id)}">Chỉ mở lớp này</button>
+                <button type="button" class="btn btn-sm ${cls.isOpenForExam ? 'btn-exit' : 'btn-secondary'}" data-quick-toggle="${escapeHtml(cls.id)}">${cls.isOpenForExam ? 'Khóa' : 'Mở thêm'}</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-edit-class="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}" data-cls-grade="${cls.grade}">Sửa lớp</button>
                 <button type="button" class="btn btn-danger btn-sm" data-del-class="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">Xóa lớp</button>
               </div>
@@ -857,7 +1098,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
                             <td>
                               <div class="toolbar-group">
                                 <button type="button" class="btn btn-secondary btn-sm" data-edit-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}" data-stu-code="${escapeHtml(s.studentCode || '')}">Sửa</button>
-                                <button type="button" class="btn btn-danger btn-sm" data-del-stu="${escapeHtml(s.id)}" data-stu-name="${escapeHtml(s.fullName)}">Xóa</button>
+                                <button type="button" class="btn btn-danger btn-sm" data-del-stu="${escapeHtml(s.id)}" data-del-stu-name="${escapeHtml(s.fullName)}">Xóa</button>
                               </div>
                             </td>
                           </tr>
@@ -874,18 +1115,17 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       }
 
       listHost.innerHTML =
-        quickBarHtml +
         classPillsHtml +
         (cards.length > 0
-          ? cards.join('')
-          : `<div class="card empty-state">Không tìm thấy học sinh nào khớp "${escapeHtml(state.classSearchText)}".</div>`);
+          ? `<div class="exam-cards-list">${cards.join('')}</div>`
+          : `<div class="empty-state">Không tìm thấy học sinh nào khớp "${escapeHtml(state.classSearchText)}".</div>`);
 
       bindQuickClassBarEvents(listHost, () => loadAndRenderClassesTab(container, { force: true }));
 
       listHost.querySelectorAll('[data-cls-pill]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.classFilterId = btn.dataset.clsPill;
-          renderClassesDynamic(listHost);
+          renderClassesDynamic(null, listHost);
         });
       });
 
@@ -914,6 +1154,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
       listHost.querySelectorAll('[data-del-class]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const ok = await confirmDialog(
             `Xóa Lớp ${btn.dataset.clsName}?`,
             `Xóa Lớp ${btn.dataset.clsName} sẽ xóa danh sách học sinh trong lớp này (các bài thi đã nộp trước đây vẫn được giữ lại).`,
@@ -921,17 +1162,23 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             true
           );
           if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.delClass)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            invalidateClassCache();
-            showToast(`Đã xóa Lớp ${btn.dataset.clsName}.`, 'success');
-            loadAndRenderClassesTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          await withBusyButton(
+            btn,
+            async () => {
+              try {
+                await apiRequest(`/api/teacher/classes/${encodeURIComponent(btn.dataset.delClass)}`, {
+                  method: 'DELETE',
+                  auth: true,
+                });
+                invalidateClassCache();
+                showToast(`Đã xóa Lớp ${btn.dataset.clsName}.`, 'success');
+                await loadAndRenderClassesTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xóa...'
+          );
         });
       });
 
@@ -951,89 +1198,127 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
       listHost.querySelectorAll('[data-del-stu]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          const stuLabel = btn.dataset.delStuName || btn.dataset.stuName || '';
           const ok = await confirmDialog(
             'Xóa học sinh?',
-            `Xóa học sinh "${btn.dataset.delStuName}" khỏi danh sách lớp?`,
+            `Xóa học sinh "${stuLabel}" khỏi danh sách lớp?`,
             'Xóa',
             true
           );
           if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/students/${encodeURIComponent(btn.dataset.delStu)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            invalidateClassCache();
-            showToast('Đã xóa học sinh.', 'success');
-            loadAndRenderClassesTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          await withBusyButton(
+            btn,
+            async () => {
+              try {
+                await apiRequest(`/api/teacher/students/${encodeURIComponent(btn.dataset.delStu)}`, {
+                  method: 'DELETE',
+                  auth: true,
+                });
+                invalidateClassCache();
+                showToast('Đã xóa học sinh.', 'success');
+                await loadAndRenderClassesTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xóa...'
+          );
         });
       });
     };
 
     const paintClassesScaffold = () => {
       container.innerHTML = `
-        <div class="card">
-          <div class="toolbar" style="margin-bottom:12px;">
-            <h3 style="margin:0;">Thêm Lớp mới</h3>
-            <div class="toolbar-group">
-              <input id="class-stu-search" class="input" style="max-width:230px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
-              <button type="button" class="btn btn-secondary btn-sm" id="refresh-classes-btn">Làm mới</button>
-            </div>
+        <section class="teacher-section">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 1</span>
+              <span>Thêm Lớp học mới (Khối 1 – Khối 5)</span>
+            </h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-classes-btn">Làm mới</button>
           </div>
-          <form id="create-class-form" class="toolbar">
-            <div class="toolbar-group" style="flex:1;">
-              <input id="new-class-name" class="input" style="max-width:220px;" placeholder="Tên lớp (VD: 1A, 2A, 3A, 4B...)" required maxlength="40" />
-              <select id="new-class-grade" class="select" style="max-width:140px;">
-                <option value="1">Khối 1</option>
-                <option value="2">Khối 2</option>
-                <option value="3">Khối 3</option>
-                <option value="4" selected>Khối 4</option>
-                <option value="5">Khối 5</option>
-              </select>
-              <label class="switch-row">
-                <input type="checkbox" id="new-class-open" />
-                <span>Mở cho vào thi ngay</span>
-              </label>
-            </div>
-            <button type="submit" class="btn btn-primary">+ Thêm Lớp</button>
-          </form>
-        </div>
-        <div id="classes-list-host"></div>
+          <div class="teacher-section-body">
+            <form id="create-class-form" class="toolbar">
+              <div class="toolbar-group" style="flex:1;">
+                <input id="new-class-name" class="input" style="max-width:240px;" placeholder="Tên lớp (VD: 1A, 2A, 3A, 4B...)" required maxlength="40" />
+                <select id="new-class-grade" class="select" style="max-width:140px;">
+                  <option value="1">Khối 1</option>
+                  <option value="2">Khối 2</option>
+                  <option value="3">Khối 3</option>
+                  <option value="4" selected>Khối 4</option>
+                  <option value="5">Khối 5</option>
+                </select>
+                <label class="switch-row">
+                  <input type="checkbox" id="new-class-open" />
+                  <span>Mở cho vào thi ngay</span>
+                </label>
+              </div>
+              <button type="submit" class="btn btn-primary" id="create-class-submit-btn">+ Thêm Lớp</button>
+            </form>
+          </div>
+        </section>
+
+        <div id="classes-quick-host"></div>
+
+        <section class="teacher-section teacher-section--indigo">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 3</span>
+              <span>Danh sách Lớp &amp; Học sinh</span>
+            </h2>
+            <input id="class-stu-search" class="input" style="max-width:250px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
+          </div>
+          <div class="teacher-section-body" id="classes-list-host"></div>
+        </section>
       `;
 
+      const quickHost = container.querySelector('#classes-quick-host');
       const listHost = container.querySelector('#classes-list-host');
-      renderClassesDynamic(listHost);
+      renderClassesDynamic(quickHost, listHost);
 
       document.getElementById('class-stu-search').addEventListener('input', (e) => {
         state.classSearchText = e.target.value;
-        renderClassesDynamic(listHost);
+        renderClassesDynamic(null, listHost);
       });
 
-      document.getElementById('refresh-classes-btn').addEventListener('click', () => {
-        invalidateClassCache();
-        loadAndRenderClassesTab(container, { force: true });
-      });
+      const refreshClsBtn = document.getElementById('refresh-classes-btn');
+      refreshClsBtn.addEventListener('click', () =>
+        withBusyButton(
+          refreshClsBtn,
+          async () => {
+            invalidateClassCache();
+            await loadAndRenderClassesTab(container, { force: true });
+          },
+          'Đang tải...'
+        )
+      );
 
-      document.getElementById('create-class-form').addEventListener('submit', async (e) => {
+      const createClsForm = document.getElementById('create-class-form');
+      const createClsBtn = document.getElementById('create-class-submit-btn');
+      createClsForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        const name = document.getElementById('new-class-name').value.trim();
-        const grade = Number(document.getElementById('new-class-grade').value);
-        const isOpenForExam = document.getElementById('new-class-open').checked;
-        try {
-          await apiRequest('/api/teacher/classes', {
-            method: 'POST',
-            body: { name, grade, isOpenForExam },
-            auth: true,
-          });
-          invalidateClassCache();
-          showToast(`Đã tạo Lớp ${name}!`, 'success');
-          loadAndRenderClassesTab(container, { force: true });
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
+        withBusyButton(
+          createClsBtn,
+          async () => {
+            const name = document.getElementById('new-class-name').value.trim();
+            const grade = Number(document.getElementById('new-class-grade').value);
+            const isOpenForExam = document.getElementById('new-class-open').checked;
+            try {
+              await apiRequest('/api/teacher/classes', {
+                method: 'POST',
+                body: { name, grade, isOpenForExam },
+                auth: true,
+              });
+              invalidateClassCache();
+              showToast(`Đã tạo Lớp ${name}!`, 'success');
+              await loadAndRenderClassesTab(container, { force: true });
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          },
+          'Đang tạo...'
+        );
       });
     };
 
@@ -1046,8 +1331,9 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         .then(() => {
           if (state.tab !== 'classes' || !container.isConnected) return;
           if (JSON.stringify(state.classes) !== prevSnap) {
+            const quickHost = container.querySelector('#classes-quick-host');
             const listHost = container.querySelector('#classes-list-host');
-            if (listHost) renderClassesDynamic(listHost);
+            if (listHost) renderClassesDynamic(quickHost, listHost);
           }
         })
         .catch(() => {});
@@ -1088,28 +1374,35 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
             </select>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:10px;">
-            <button type="button" class="btn btn-secondary" data-modal-close>Hủy</button>
-            <button type="submit" class="btn btn-primary">Lưu thay đổi</button>
+            <button type="button" class="btn btn-exit" data-modal-close>Hủy</button>
+            <button type="submit" class="btn btn-primary" id="edit-cls-save-btn">Lưu thay đổi</button>
           </div>
         </form>
       `,
       onMount(dialog) {
-        dialog.querySelector('#edit-cls-form').addEventListener('submit', async (e) => {
+        const saveBtn = dialog.querySelector('#edit-cls-save-btn');
+        dialog.querySelector('#edit-cls-form').addEventListener('submit', (e) => {
           e.preventDefault();
-          const name = dialog.querySelector('#edit-cls-name').value.trim();
-          const grade = Number(dialog.querySelector('#edit-cls-grade').value);
-          try {
-            await apiRequest(`/api/teacher/classes/${encodeURIComponent(classId)}`, {
-              method: 'PUT',
-              body: { name, grade },
-              auth: true,
-            });
-            closeModal();
-            showToast('Đã cập nhật lớp học.', 'success');
-            onSaved();
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          withBusyButton(
+            saveBtn,
+            async () => {
+              const name = dialog.querySelector('#edit-cls-name').value.trim();
+              const grade = Number(dialog.querySelector('#edit-cls-grade').value);
+              try {
+                await apiRequest(`/api/teacher/classes/${encodeURIComponent(classId)}`, {
+                  method: 'PUT',
+                  body: { name, grade },
+                  auth: true,
+                });
+                closeModal();
+                showToast('Đã cập nhật lớp học.', 'success');
+                onSaved();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang lưu...'
+          );
         });
       },
     });
@@ -1127,31 +1420,38 @@ Lê Gia Bảo
 HS003, Trần Thảo Vy" required></textarea>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:10px;">
-            <button type="button" class="btn btn-secondary" data-modal-close>Hủy</button>
-            <button type="submit" class="btn btn-primary">Lưu vào Lớp ${escapeHtml(className)}</button>
+            <button type="button" class="btn btn-exit" data-modal-close>Hủy</button>
+            <button type="submit" class="btn btn-primary" id="bulk-stu-save-btn">Lưu vào Lớp ${escapeHtml(className)}</button>
           </div>
         </form>
       `,
       onMount(dialog) {
         dialog.querySelector('#bulk-stu-text').focus();
-        dialog.querySelector('#bulk-stu-form').addEventListener('submit', async (e) => {
+        const saveBtn = dialog.querySelector('#bulk-stu-save-btn');
+        dialog.querySelector('#bulk-stu-form').addEventListener('submit', (e) => {
           e.preventDefault();
-          const text = dialog.querySelector('#bulk-stu-text').value;
-          try {
-            const res = await apiRequest(
-              `/api/teacher/classes/${encodeURIComponent(classId)}/students`,
-              {
-                method: 'POST',
-                body: { text },
-                auth: true,
+          withBusyButton(
+            saveBtn,
+            async () => {
+              const text = dialog.querySelector('#bulk-stu-text').value;
+              try {
+                const res = await apiRequest(
+                  `/api/teacher/classes/${encodeURIComponent(classId)}/students`,
+                  {
+                    method: 'POST',
+                    body: { text },
+                    auth: true,
+                  }
+                );
+                closeModal();
+                showToast(`Đã thêm ${res.addedCount} học sinh vào Lớp ${className}!`, 'success');
+                onAdded();
+              } catch (err) {
+                showToast(err.message, 'error');
               }
-            );
-            closeModal();
-            showToast(`Đã thêm ${res.addedCount} học sinh vào Lớp ${className}!`, 'success');
-            onAdded();
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+            },
+            'Đang thêm...'
+          );
         });
       },
     });
@@ -1172,28 +1472,35 @@ HS003, Trần Thảo Vy" required></textarea>
             <input id="edit-stu-code" class="input" value="${escapeHtml(currentCode)}" maxlength="60" />
           </div>
           <div style="display:flex;justify-content:flex-end;gap:10px;">
-            <button type="button" class="btn btn-secondary" data-modal-close>Hủy</button>
-            <button type="submit" class="btn btn-primary">Lưu thay đổi</button>
+            <button type="button" class="btn btn-exit" data-modal-close>Hủy</button>
+            <button type="submit" class="btn btn-primary" id="edit-stu-save-btn">Lưu thay đổi</button>
           </div>
         </form>
       `,
       onMount(dialog) {
-        dialog.querySelector('#edit-stu-form').addEventListener('submit', async (e) => {
+        const saveBtn = dialog.querySelector('#edit-stu-save-btn');
+        dialog.querySelector('#edit-stu-form').addEventListener('submit', (e) => {
           e.preventDefault();
-          const fullName = dialog.querySelector('#edit-stu-name').value.trim();
-          const studentCode = dialog.querySelector('#edit-stu-code').value.trim();
-          try {
-            await apiRequest(`/api/teacher/students/${encodeURIComponent(studentId)}`, {
-              method: 'PUT',
-              body: { fullName, studentCode },
-              auth: true,
-            });
-            closeModal();
-            showToast('Đã cập nhật học sinh.', 'success');
-            onSaved();
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          withBusyButton(
+            saveBtn,
+            async () => {
+              const fullName = dialog.querySelector('#edit-stu-name').value.trim();
+              const studentCode = dialog.querySelector('#edit-stu-code').value.trim();
+              try {
+                await apiRequest(`/api/teacher/students/${encodeURIComponent(studentId)}`, {
+                  method: 'PUT',
+                  body: { fullName, studentCode },
+                  auth: true,
+                });
+                closeModal();
+                showToast('Đã cập nhật học sinh.', 'success');
+                onSaved();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang lưu...'
+          );
         });
       },
     });
@@ -1279,8 +1586,8 @@ HS003, Trần Thảo Vy" required></textarea>
             }
           });
         });
-        exportHost.querySelector('#bulk-delete-subs-btn')?.addEventListener('click', () => {
-          handleBulkDeleteFilteredSubmissions();
+        exportHost.querySelector('#bulk-delete-subs-btn')?.addEventListener('click', (ev) => {
+          handleBulkDeleteFilteredSubmissions(null, ev.currentTarget);
         });
         return;
       }
@@ -1316,48 +1623,33 @@ HS003, Trần Thảo Vy" required></textarea>
 
       const cls = state.selectedClass;
       const slug = cls ? `Lop_${cls}_` : '';
-      exportHost.querySelector('#bulk-delete-subs-btn')?.addEventListener('click', () => {
-        handleBulkDeleteFilteredSubmissions();
-      });
-      exportHost.querySelector('#export-xlsx-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(
-          buildExportUrl('xlsx', cls),
-          `KetQua_${slug}${selectedExamObj.code}.xlsx`
-        ).catch((err) => showToast(err.message, 'error'));
-      });
-      exportHost.querySelector('#export-stats-csv-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(
-          buildExportUrl('stats-csv', cls),
-          `ThongKeDiem_${slug}${selectedExamObj.code}.csv`
-        ).catch((err) => showToast(err.message, 'error'));
-      });
-      exportHost.querySelector('#export-stats-html-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(
-          buildExportUrl('stats-html', cls),
-          `ThongKeDiem_${slug}${selectedExamObj.code}.html`
-        ).catch((err) => showToast(err.message, 'error'));
-      });
-      exportHost.querySelector('#export-csv-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(buildExportUrl('csv', cls), `BangDiem_${slug}${selectedExamObj.code}.csv`).catch((err) =>
-          showToast(err.message, 'error')
+      const bindDownloadBtn = (selector, format, filename) => {
+        const btn = exportHost.querySelector(selector);
+        btn?.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                await downloadTeacherFile(buildExportUrl(format, cls), filename);
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xuất...'
+          )
         );
+      };
+
+      exportHost.querySelector('#bulk-delete-subs-btn')?.addEventListener('click', (ev) => {
+        handleBulkDeleteFilteredSubmissions(null, ev.currentTarget);
       });
-      exportHost.querySelector('#export-html-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(buildExportUrl('html', cls), `ToanBoBaiLam_${slug}${selectedExamObj.code}.html`).catch(
-          (err) => showToast(err.message, 'error')
-        );
-      });
-      exportHost.querySelector('#export-detail-csv-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(
-          buildExportUrl('detail-csv', cls),
-          `ChiTietBaiLam_${slug}${selectedExamObj.code}.csv`
-        ).catch((err) => showToast(err.message, 'error'));
-      });
-      exportHost.querySelector('#export-json-btn')?.addEventListener('click', () => {
-        downloadTeacherFile(buildExportUrl('json', cls), `BaiLam_${slug}${selectedExamObj.code}.json`).catch((err) =>
-          showToast(err.message, 'error')
-        );
-      });
+      bindDownloadBtn('#export-xlsx-btn', 'xlsx', `KetQua_${slug}${selectedExamObj.code}.xlsx`);
+      bindDownloadBtn('#export-stats-csv-btn', 'stats-csv', `ThongKeDiem_${slug}${selectedExamObj.code}.csv`);
+      bindDownloadBtn('#export-stats-html-btn', 'stats-html', `ThongKeDiem_${slug}${selectedExamObj.code}.html`);
+      bindDownloadBtn('#export-csv-btn', 'csv', `BangDiem_${slug}${selectedExamObj.code}.csv`);
+      bindDownloadBtn('#export-html-btn', 'html', `ToanBoBaiLam_${slug}${selectedExamObj.code}.html`);
+      bindDownloadBtn('#export-detail-csv-btn', 'detail-csv', `ChiTietBaiLam_${slug}${selectedExamObj.code}.csv`);
+      bindDownloadBtn('#export-json-btn', 'json', `BaiLam_${slug}${selectedExamObj.code}.json`);
     };
 
     const syncClassSelectOptions = (classes) => {
@@ -1374,7 +1666,8 @@ HS003, Trần Thảo Vy" required></textarea>
       `;
     };
 
-    const handleBulkDeleteFilteredSubmissions = async (targetClassOverride = null) => {
+    const handleBulkDeleteFilteredSubmissions = async (targetClassOverride = null, triggerBtn = null) => {
+      if (triggerBtn?.disabled) return;
       const baseData = getBestBaseData();
       if (!baseData) return;
       const list = filterAndSortSubmissionsLocal(baseData.submissions || [], {
@@ -1401,19 +1694,25 @@ HS003, Trần Thảo Vy" required></textarea>
         true
       );
       if (!ok) return;
-      try {
-        const res = await apiRequest('/api/teacher/submissions/bulk-delete', {
-          method: 'POST',
-          body: { ids: list.map((s) => s.id) },
-          auth: true,
-        });
-        invalidateExamCache();
-        invalidateSubmissionsCache();
-        showToast(`Đã xóa ${res.deletedCount} bài làm.`, 'success');
-        loadAndRenderSubmissionsTab(container, { force: true });
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
+      await withBusyButton(
+        triggerBtn,
+        async () => {
+          try {
+            const res = await apiRequest('/api/teacher/submissions/bulk-delete', {
+              method: 'POST',
+              body: { ids: list.map((s) => s.id) },
+              auth: true,
+            });
+            invalidateExamCache();
+            invalidateSubmissionsCache();
+            showToast(`Đã xóa ${res.deletedCount} bài làm.`, 'success');
+            await loadAndRenderSubmissionsTab(container, { force: true });
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        },
+        'Đang xóa...'
+      );
     };
 
     const renderDynamicArea = () => {
@@ -1447,6 +1746,25 @@ HS003, Trần Thảo Vy" required></textarea>
       const renderSubmissionRows = () => {
         if (submissions.length === 0) {
           return `<div class="empty-state">Chưa có bài làm nào phù hợp bộ lọc.</div>`;
+        }
+
+        // Compute chronological attempt numbers (Lần 1, Lần 2...) per (examId, studentId/Name)
+        const attemptMetaById = new Map();
+        const groupedAttempts = new Map();
+        for (const row of baseData.submissions || []) {
+          const gk = `${row.examId || ''}::${row.studentId || `${row.studentClass}__${row.studentName}`}`;
+          if (!groupedAttempts.has(gk)) groupedAttempts.set(gk, []);
+          groupedAttempts.get(gk).push(row);
+        }
+        for (const list of groupedAttempts.values()) {
+          if (list.length > 1) {
+            const ordered = [...list].sort((a, b) =>
+              String(a.submittedAt || '').localeCompare(String(b.submittedAt || ''))
+            );
+            ordered.forEach((item, idx) => {
+              attemptMetaById.set(item.id, { attemptNo: idx + 1, totalAttempts: ordered.length });
+            });
+          }
         }
 
         const rowsHtml = [];
@@ -1488,10 +1806,18 @@ HS003, Trần Thảo Vy" required></textarea>
             `);
           }
 
+          const attInfo = attemptMetaById.get(s.id);
           rowsHtml.push(`
             <tr>
               <td>${stuStt !== null ? `<span class="chip">${stuStt}</span>` : '<span class="muted">—</span>'}</td>
-              <td><strong>${escapeHtml(s.studentName)}</strong></td>
+              <td>
+                <strong>${escapeHtml(s.studentName)}</strong>
+                ${
+                  attInfo
+                    ? `<span class="chip info" style="margin-left:6px;">Lần ${attInfo.attemptNo}/${attInfo.totalAttempts}</span>`
+                    : ''
+                }
+              </td>
               <td>
                 <span class="chip">${escapeHtml(clsLabel)}</span>
                 ${s.studentCode ? `<div class="muted">SBD: ${escapeHtml(s.studentCode)}</div>` : ''}
@@ -1570,9 +1896,12 @@ HS003, Trần Thảo Vy" required></textarea>
         ${
           questionStats && questionStats.length > 0
             ? `
-            <div class="card">
-              <div class="toolbar" style="${state.showQuestionStats ? 'margin-bottom:12px;' : ''}">
-                <h3 style="margin:0;font-size:15px;">Phân tích tỉ lệ đúng từng câu hỏi (${questionStats.length} câu • ${escapeHtml(classTargetText)})</h3>
+            <section class="teacher-section">
+              <div class="teacher-section-head">
+                <h2 class="teacher-section-title">
+                  <span class="section-zone-badge">Phân tích</span>
+                  <span>Tỉ lệ đúng từng câu hỏi (${questionStats.length} câu • ${escapeHtml(classTargetText)})</span>
+                </h2>
                 <button type="button" class="btn btn-secondary btn-sm" id="toggle-qstats-btn">
                   ${state.showQuestionStats ? 'Thu gọn bảng câu hỏi' : 'Xem chi tiết từng câu'}
                 </button>
@@ -1580,47 +1909,59 @@ HS003, Trần Thảo Vy" required></textarea>
               ${
                 state.showQuestionStats
                   ? `
-                  <div class="table-wrap">
-                    <table class="data-table">
-                      <thead>
-                        <tr>
-                          <th>Câu</th>
-                          <th>Dạng</th>
-                          <th>Nội dung câu hỏi</th>
-                          <th>Đúng</th>
-                          <th>1 phần</th>
-                          <th>Sai / Bỏ</th>
-                          <th>Tỉ lệ đúng</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        ${questionStats
-                          .map(
-                            (q) => `
-                            <tr>
-                              <td><strong>Câu ${q.questionOrder + 1}</strong></td>
-                              <td><span class="chip">${escapeHtml(questionTypeLabel(q.questionType))}</span></td>
-                              <td style="max-width:340px;">${escapeHtml(q.prompt)}</td>
-                              <td><span class="chip success">${q.correctCount}</span></td>
-                              <td>${q.partialCount > 0 ? `<span class="chip warning">${q.partialCount}</span>` : '0'}</td>
-                              <td>${q.incorrectCount + q.unansweredCount}</td>
-                              <td><strong>${q.correctRate}%</strong> (${q.avgEarnedPoints}/${q.maxPoints}đ)</td>
-                            </tr>
-                          `
-                          )
-                          .join('')}
-                      </tbody>
-                    </table>
+                  <div class="teacher-section-body">
+                    <div class="table-wrap">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>Câu</th>
+                            <th>Dạng</th>
+                            <th>Nội dung câu hỏi</th>
+                            <th>Đúng</th>
+                            <th>1 phần</th>
+                            <th>Sai / Bỏ</th>
+                            <th>Tỉ lệ đúng</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${questionStats
+                            .map(
+                              (q) => `
+                              <tr>
+                                <td><strong>Câu ${q.questionOrder + 1}</strong></td>
+                                <td><span class="chip">${escapeHtml(questionTypeLabel(q.questionType))}</span></td>
+                                <td style="max-width:340px;">${escapeHtml(q.prompt)}</td>
+                                <td><span class="chip success">${q.correctCount}</span></td>
+                                <td>${q.partialCount > 0 ? `<span class="chip warning">${q.partialCount}</span>` : '0'}</td>
+                                <td>${q.incorrectCount + q.unansweredCount}</td>
+                                <td><strong>${q.correctRate}%</strong> (${q.avgEarnedPoints}/${q.maxPoints}đ)</td>
+                              </tr>
+                            `
+                            )
+                            .join('')}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 `
                   : ''
               }
-            </div>
+            </section>
           `
             : ''
         }
 
-        <div class="table-wrap">${renderSubmissionRows()}</div>
+        <section class="teacher-section teacher-section--indigo">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 3</span>
+              <span>Bảng điểm &amp; Danh sách Bài làm Học sinh (${submissions.length} bài)</span>
+            </h2>
+          </div>
+          <div class="teacher-section-body" style="padding:0;">
+            <div class="table-wrap" style="border:none;border-radius:0;">${renderSubmissionRows()}</div>
+          </div>
+        </section>
       `;
 
       bodyHost.querySelector('#toggle-qstats-btn')?.addEventListener('click', () => {
@@ -1628,77 +1969,69 @@ HS003, Trần Thảo Vy" required></textarea>
         renderDynamicArea();
       });
 
-      bodyHost.querySelectorAll('[data-cls-xlsx]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const [exId, exCode, clsName] = btn.dataset.clsXlsx.split(':');
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=xlsx&class=${encodeURIComponent(clsName)}`,
-            `KetQua_Lop_${clsName}_${exCode}.xlsx`
-          ).catch((err) => showToast(err.message, 'error'));
+      const bindClsExport = (attr, format, filePrefix, ext) => {
+        bodyHost.querySelectorAll(`[${attr}]`).forEach((btn) => {
+          btn.addEventListener('click', () =>
+            withBusyButton(
+              btn,
+              async () => {
+                const rawVal = btn.getAttribute(attr) || '';
+                const [exId, exCode, clsName] = rawVal.split(':');
+                try {
+                  await downloadTeacherFile(
+                    `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=${format}&class=${encodeURIComponent(clsName)}`,
+                    `${filePrefix}_Lop_${clsName}_${exCode}.${ext}`
+                  );
+                } catch (err) {
+                  showToast(err.message, 'error');
+                }
+              },
+              'Đang xuất...'
+            )
+          );
         });
-      });
+      };
 
-      bodyHost.querySelectorAll('[data-cls-stats-csv]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const [exId, exCode, clsName] = btn.dataset.clsStatsCsv.split(':');
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=stats-csv&class=${encodeURIComponent(clsName)}`,
-            `ThongKeDiem_Lop_${clsName}_${exCode}.csv`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
-      });
-
-      bodyHost.querySelectorAll('[data-cls-stats-html]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const [exId, exCode, clsName] = btn.dataset.clsStatsHtml.split(':');
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=stats-html&class=${encodeURIComponent(clsName)}`,
-            `ThongKeDiem_Lop_${clsName}_${exCode}.html`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
-      });
-
-      bodyHost.querySelectorAll('[data-cls-csv]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const [exId, exCode, clsName] = btn.dataset.clsCsv.split(':');
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=csv&class=${encodeURIComponent(clsName)}`,
-            `BangDiem_Lop_${clsName}_${exCode}.csv`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
-      });
-
-      bodyHost.querySelectorAll('[data-cls-html]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const [exId, exCode, clsName] = btn.dataset.clsHtml.split(':');
-          downloadTeacherFile(
-            `/api/teacher/exams/${encodeURIComponent(exId)}/export?format=html&class=${encodeURIComponent(clsName)}`,
-            `ToanBoBaiLam_Lop_${clsName}_${exCode}.html`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
-      });
+      bindClsExport('data-cls-xlsx', 'xlsx', 'KetQua', 'xlsx');
+      bindClsExport('data-cls-stats-csv', 'stats-csv', 'ThongKeDiem', 'csv');
+      bindClsExport('data-cls-stats-html', 'stats-html', 'ThongKeDiem', 'html');
+      bindClsExport('data-cls-csv', 'csv', 'BangDiem', 'csv');
+      bindClsExport('data-cls-html', 'html', 'ToanBoBaiLam', 'html');
 
       bodyHost.querySelectorAll('[data-cls-del-subs]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          handleBulkDeleteFilteredSubmissions(btn.dataset.clsDelSubs);
+          handleBulkDeleteFilteredSubmissions(btn.dataset.clsDelSubs, btn);
         });
       });
 
       bodyHost.querySelectorAll('[data-inspect-sub]').forEach((btn) => {
-        btn.addEventListener('click', () => openSubmissionInspector(btn.dataset.inspectSub));
+        btn.addEventListener('click', () =>
+          withBusyButton(btn, () => openSubmissionInspector(btn.dataset.inspectSub), 'Đang mở...')
+        );
       });
 
       bodyHost.querySelectorAll('[data-save-sub-html]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          downloadTeacherFile(
-            `/api/teacher/submissions/${encodeURIComponent(btn.dataset.saveSubHtml)}/export?format=html`,
-            `BaiLam_${btn.dataset.saveSubName}.html`
-          ).catch((err) => showToast(err.message, 'error'));
-        });
+        btn.addEventListener('click', () =>
+          withBusyButton(
+            btn,
+            async () => {
+              try {
+                await downloadTeacherFile(
+                  `/api/teacher/submissions/${encodeURIComponent(btn.dataset.saveSubHtml)}/export?format=html`,
+                  `BaiLam_${btn.dataset.saveSubName}.html`
+                );
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang tải...'
+          )
+        );
       });
 
       bodyHost.querySelectorAll('[data-del-sub]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const ok = await confirmDialog(
             'Xóa bài làm để cho học sinh thi lại?',
             `Xóa bài làm của "${btn.dataset.delStu}" sẽ mở khóa để học sinh này có thể làm lại bài thi.`,
@@ -1706,18 +2039,24 @@ HS003, Trần Thảo Vy" required></textarea>
             true
           );
           if (!ok) return;
-          try {
-            await apiRequest(`/api/teacher/submissions/${encodeURIComponent(btn.dataset.delSub)}`, {
-              method: 'DELETE',
-              auth: true,
-            });
-            invalidateExamCache();
-            invalidateSubmissionsCache();
-            showToast('Đã xóa bài làm và mở khóa thi lại.', 'success');
-            loadAndRenderSubmissionsTab(container, { force: true });
-          } catch (err) {
-            showToast(err.message, 'error');
-          }
+          await withBusyButton(
+            btn,
+            async () => {
+              try {
+                await apiRequest(`/api/teacher/submissions/${encodeURIComponent(btn.dataset.delSub)}`, {
+                  method: 'DELETE',
+                  auth: true,
+                });
+                invalidateExamCache();
+                invalidateSubmissionsCache();
+                showToast('Đã xóa bài làm và mở khóa thi lại.', 'success');
+                await loadAndRenderSubmissionsTab(container, { force: true });
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+            'Đang xóa...'
+          );
         });
       });
     };
@@ -1727,9 +2066,16 @@ HS003, Trần Thảo Vy" required></textarea>
       const classes = baseData?.classes || [];
 
       container.innerHTML = `
-        <div class="card">
-          <div class="toolbar">
-            <div class="toolbar-group" style="flex:1;">
+        <section class="teacher-section teacher-section--ocean">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 1</span>
+              <span>Bộ lọc Đề thi, Lớp &amp; Sắp xếp</span>
+            </h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-subs-btn">Làm mới</button>
+          </div>
+          <div class="teacher-section-body">
+            <div class="toolbar-group">
               <select class="select" id="filter-exam" style="max-width:290px;">
                 <option value="">-- Tất cả bài thi --</option>
                 ${state.exams
@@ -1756,13 +2102,24 @@ HS003, Trần Thảo Vy" required></textarea>
                 <option value="time" ${state.sortMode === 'time' ? 'selected' : ''}>Sắp xếp: Mới nộp nhất</option>
               </select>
 
-              <input class="input" id="filter-search" style="max-width:220px;" placeholder="Tìm tên học sinh, SBD..." value="${escapeHtml(state.searchText)}" />
-              <button type="button" class="btn btn-secondary btn-sm" id="refresh-subs-btn">Làm mới</button>
+              <input class="input" id="filter-search" style="max-width:230px;" placeholder="Tìm tên học sinh, SBD..." value="${escapeHtml(state.searchText)}" />
             </div>
           </div>
-          <div class="export-action-bar" id="subs-export-host"></div>
-        </div>
-        <div id="subs-body-host"></div>
+        </section>
+
+        <section class="teacher-section teacher-section--amber">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 2</span>
+              <span>Xuất Báo cáo (.xlsx / CSV / HTML) &amp; Xóa DS Điểm</span>
+            </h2>
+          </div>
+          <div class="teacher-section-body">
+            <div class="export-action-bar" id="subs-export-host" style="margin-top:0;padding-top:0;border-top:none;"></div>
+          </div>
+        </section>
+
+        <div id="subs-body-host" class="teacher-tab-stack"></div>
       `;
 
       renderExportControls();
@@ -1806,10 +2163,17 @@ HS003, Trần Thảo Vy" required></textarea>
         renderDynamicArea();
       });
 
-      document.getElementById('refresh-subs-btn').addEventListener('click', () => {
-        invalidateSubmissionsCache(state.selectedExamId);
-        loadAndRenderSubmissionsTab(container, { force: true });
-      });
+      const refreshSubsBtn = document.getElementById('refresh-subs-btn');
+      refreshSubsBtn.addEventListener('click', () =>
+        withBusyButton(
+          refreshSubsBtn,
+          async () => {
+            invalidateSubmissionsCache(state.selectedExamId);
+            await loadAndRenderSubmissionsTab(container, { force: true });
+          },
+          'Đang tải...'
+        )
+      );
     };
 
     try {
@@ -1819,11 +2183,11 @@ HS003, Trần Thảo Vy" required></textarea>
         if (state.selectedExamId && state.selectedClass) refreshQuestionStatsForClass();
 
         const cachedExact = getCachedSubsEntry(state.selectedExamId);
-        const isStale = !cachedExact || Date.now() - cachedExact.fetchedAt >= TEACHER_CACHE_TTL_MS;
+        const isStale = !cachedExact || Date.now() - cachedExact.fetchedAt >= 3000;
         if (isStale) {
           const prevCount = (warmBase.submissions || []).length;
           const prevLatest = warmBase.submissions?.[0]?.submittedAt || '';
-          fetchSubmissionsForExam(state.selectedExamId, !cachedExact)
+          fetchSubmissionsForExam(state.selectedExamId, true)
             .then((fresh) => {
               if (state.tab !== 'submissions' || !container.isConnected) return;
               const freshLatest = fresh.submissions?.[0]?.submittedAt || '';
@@ -1900,17 +2264,28 @@ HS003, Trần Thảo Vy" required></textarea>
         title: `Chi tiết bài làm: ${sub.studentName} (${sub.studentClass || '—'})`,
         bodyHtml: `${headerSummaryHtml}${reviewHtml}`,
         footerHtml: `
-          <button type="button" class="btn btn-soft" id="save-sub-file-btn">Lưu bài làm (HTML)</button>
+          <button type="button" class="btn btn-primary" id="save-sub-file-btn">Lưu bài làm (HTML)</button>
           <button type="button" class="btn btn-secondary" id="print-sub-btn">In bài làm</button>
-          <button type="button" class="btn btn-primary" data-modal-close>Đóng</button>
+          <button type="button" class="btn btn-exit" data-modal-close>Đóng</button>
         `,
         onMount(dialog) {
-          dialog.querySelector('#save-sub-file-btn').addEventListener('click', () => {
-            downloadTeacherFile(
-              `/api/teacher/submissions/${encodeURIComponent(sub.id)}/export?format=html`,
-              `BaiLam_${sub.studentName}.html`
-            ).catch((err) => showToast(err.message, 'error'));
-          });
+          const saveSubBtn = dialog.querySelector('#save-sub-file-btn');
+          saveSubBtn.addEventListener('click', () =>
+            withBusyButton(
+              saveSubBtn,
+              async () => {
+                try {
+                  await downloadTeacherFile(
+                    `/api/teacher/submissions/${encodeURIComponent(sub.id)}/export?format=html`,
+                    `BaiLam_${sub.studentName}.html`
+                  );
+                } catch (err) {
+                  showToast(err.message, 'error');
+                }
+              },
+              'Đang tải...'
+            )
+          );
 
           dialog.querySelector('#print-sub-btn').addEventListener('click', () => {
             let printSheet = document.getElementById('print-only-sheet');
@@ -1957,45 +2332,59 @@ HS003, Trần Thảo Vy" required></textarea>
 
     container.innerHTML = `
       <div class="form-grid">
-        <div class="card">
-          <h3 style="margin-top:0;">Địa chỉ truy cập &amp; Nơi lưu dữ liệu</h3>
-          <div style="margin-bottom:12px;">
-            <span class="chip primary">Chế độ: ${escapeHtml(backendLabel)}</span>
+        <section class="teacher-section">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 1</span>
+              <span>Địa chỉ truy cập &amp; Nơi lưu dữ liệu</span>
+            </h2>
           </div>
-          ${
-            sheetUrl
-              ? `<div style="margin-bottom:12px;"><a href="${escapeHtml(sheetUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-soft btn-sm">Mở Google Sheet dữ liệu</a></div>`
-              : ''
-          }
-          <p class="muted" style="margin-bottom:8px;">Link học sinh:</p>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
-            ${urlRows}
+          <div class="teacher-section-body">
+            <div style="margin-bottom:12px;">
+              <span class="chip primary">Chế độ: ${escapeHtml(backendLabel)}</span>
+            </div>
+            ${
+              sheetUrl
+                ? `<div style="margin-bottom:12px;"><a href="${escapeHtml(sheetUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-soft btn-sm">Mở Google Sheet dữ liệu</a></div>`
+                : ''
+            }
+            <p class="muted" style="margin-bottom:8px;">Link học sinh:</p>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+              ${urlRows}
+            </div>
+            <h4 style="margin:0 0 6px;font-size:14px;">Link Giáo viên:</h4>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--theme-soft);">
+              <code>${escapeHtml(teacherDirectUrl)}</code>
+              <button type="button" class="btn btn-primary btn-sm" data-copy-url="${escapeHtml(teacherDirectUrl)}">Sao chép</button>
+            </div>
           </div>
-          <h4 style="margin:0 0 6px;font-size:14px;">Link Giáo viên:</h4>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:#ede7f6;">
-            <code>${escapeHtml(teacherDirectUrl)}</code>
-            <button type="button" class="btn btn-soft btn-sm" data-copy-url="${escapeHtml(teacherDirectUrl)}">Sao chép</button>
-          </div>
-        </div>
+        </section>
 
-        <div class="card">
-          <h3 style="margin-top:0;">Đổi mã PIN Giáo viên</h3>
-          <form id="change-pin-form" style="display:flex;flex-direction:column;gap:12px;">
-            <div class="field">
-              <label>Mã PIN hiện tại</label>
-              <input type="password" class="input" id="cur-pin" required />
-            </div>
-            <div class="field">
-              <label>Mã PIN mới (tối thiểu 4 ký tự)</label>
-              <input type="password" class="input" id="new-pin" minlength="4" maxlength="32" required />
-            </div>
-            <div class="field">
-              <label>Nhập lại mã PIN mới</label>
-              <input type="password" class="input" id="confirm-pin" minlength="4" maxlength="32" required />
-            </div>
-            <button type="submit" class="btn btn-primary">Lưu mã PIN mới</button>
-          </form>
-        </div>
+        <section class="teacher-section teacher-section--indigo">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 2</span>
+              <span>Bảo mật &amp; Đổi mã PIN Giáo viên</span>
+            </h2>
+          </div>
+          <div class="teacher-section-body">
+            <form id="change-pin-form" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="field">
+                <label>Mã PIN hiện tại</label>
+                <input type="password" class="input" id="cur-pin" required />
+              </div>
+              <div class="field">
+                <label>Mã PIN mới (tối thiểu 4 ký tự)</label>
+                <input type="password" class="input" id="new-pin" minlength="4" maxlength="32" required />
+              </div>
+              <div class="field">
+                <label>Nhập lại mã PIN mới</label>
+                <input type="password" class="input" id="confirm-pin" minlength="4" maxlength="32" required />
+              </div>
+              <button type="submit" class="btn btn-primary" id="change-pin-btn">Lưu mã PIN mới</button>
+            </form>
+          </div>
+        </section>
       </div>
     `;
 
@@ -2003,7 +2392,9 @@ HS003, Trần Thảo Vy" required></textarea>
       btn.addEventListener('click', () => copyText(btn.dataset.copyUrl));
     });
 
-    document.getElementById('change-pin-form').addEventListener('submit', async (e) => {
+    const changePinForm = document.getElementById('change-pin-form');
+    const changePinBtn = document.getElementById('change-pin-btn');
+    changePinForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const currentPin = document.getElementById('cur-pin').value;
       const newPin = document.getElementById('new-pin').value;
@@ -2012,17 +2403,23 @@ HS003, Trần Thảo Vy" required></textarea>
         showToast('Mã PIN mới nhập lại không khớp.', 'error');
         return;
       }
-      try {
-        await apiRequest('/api/teacher/pin', {
-          method: 'PUT',
-          body: { currentPin, newPin },
-          auth: true,
-        });
-        showToast('Đổi mã PIN giáo viên thành công!', 'success');
-        e.target.reset();
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
+      withBusyButton(
+        changePinBtn,
+        async () => {
+          try {
+            await apiRequest('/api/teacher/pin', {
+              method: 'PUT',
+              body: { currentPin, newPin },
+              auth: true,
+            });
+            showToast('Đổi mã PIN giáo viên thành công!', 'success');
+            changePinForm.reset();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        },
+        'Đang lưu...'
+      );
     });
   }
 
@@ -2040,11 +2437,12 @@ function createBlankExam() {
     isActive: true,
     shuffleQuestions: true,
     shuffleOptions: true,
+    allowMultipleAttempts: false,
     showResultAfterSubmit: true,
     requireStudentCode: false,
     allowedClassMode: 'open_classes',
     allowedClassIds: [],
-    themeColor: '#5e35b1',
+    themeColor: DEFAULT_THEME_COLOR,
     questions: [createBlankQuestion('single_choice')],
   };
 }
@@ -2151,6 +2549,8 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
   const exam = JSON.parse(JSON.stringify(initialExam));
   if (!exam.allowedClassMode) exam.allowedClassMode = 'open_classes';
   if (!Array.isArray(exam.allowedClassIds)) exam.allowedClassIds = [];
+  exam.allowMultipleAttempts = Boolean(exam.allowMultipleAttempts);
+  exam.themeColor = resolveThemeColor(exam.themeColor);
 
   function totalPoints() {
     return (
@@ -2185,11 +2585,11 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
 
     app.innerHTML = `
       <div class="form-container" style="max-width:880px;">
-        <div class="toolbar">
-          <button type="button" class="btn btn-secondary" id="builder-back-btn">← Quay lại danh sách</button>
+        <div class="card toolbar">
+          <button type="button" class="btn btn-back" id="builder-back-btn">← Quay lại danh sách</button>
           <div class="toolbar-group">
             <span class="chip primary" id="builder-summary-chip">${exam.questions.length} câu hỏi • Tổng ${totalPoints()} điểm</span>
-            <button type="button" class="btn btn-secondary btn-sm" id="equalize-10-btn" title="Chia đều 10 điểm cho tất cả câu hỏi">Chia đều = 10 điểm</button>
+            <button type="button" class="btn btn-soft btn-sm" id="builder-upload-docx-btn">Nạp từ file Word (.docx)</button>
             <button type="button" class="btn btn-primary" id="builder-save-top-btn">Lưu đề thi</button>
           </div>
         </div>
@@ -2247,6 +2647,28 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
             }
           </div>
 
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid #eef0f2;">
+            <strong style="display:block;margin-bottom:8px;">Số lượt làm bài của mỗi học sinh:</strong>
+            <div style="display:flex;flex-wrap:wrap;gap:12px;">
+              <label class="switch-row" style="padding:8px 12px;border:1.5px solid ${
+                !exam.allowMultipleAttempts ? 'var(--theme-color)' : 'var(--border)'
+              };border-radius:9px;background:${!exam.allowMultipleAttempts ? 'var(--theme-soft)' : '#fff'};">
+                <input type="radio" name="ex_attempt_mode" value="single" ${
+                  !exam.allowMultipleAttempts ? 'checked' : ''
+                } />
+                <span><strong>Chỉ được làm 1 lần</strong> (Thi chính thức — nộp xong khóa tên)</span>
+              </label>
+              <label class="switch-row" style="padding:8px 12px;border:1.5px solid ${
+                exam.allowMultipleAttempts ? 'var(--theme-color)' : 'var(--border)'
+              };border-radius:9px;background:${exam.allowMultipleAttempts ? 'var(--theme-soft)' : '#fff'};">
+                <input type="radio" name="ex_attempt_mode" value="multiple" ${
+                  exam.allowMultipleAttempts ? 'checked' : ''
+                } />
+                <span><strong>Được làm nhiều lần</strong> (Ôn luyện — lưu lại toàn bộ các lượt thi)</span>
+              </label>
+            </div>
+          </div>
+
           <div style="display:flex;flex-wrap:wrap;gap:16px;margin-top:14px;padding-top:12px;border-top:1px solid #eef0f2;">
             <label class="switch-row">
               <input type="checkbox" id="ex-active" ${exam.isActive ? 'checked' : ''} />
@@ -2267,6 +2689,25 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
           </div>
         </div>
 
+        <div class="card total-score-bar">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <strong>Tổng số điểm các câu hỏi:</strong>
+              <span class="chip primary" id="builder-total-badge">${totalPoints()} điểm (${exam.questions.length} câu)</span>
+            </div>
+            <div class="toolbar-group">
+              <label class="total-score-input-wrap" for="ex-target-total">
+                <span>Đặt tổng điểm:</span>
+                <input type="number" step="0.25" min="0.5" max="2000" class="input" id="ex-target-total" value="${totalPoints()}" style="width:94px;padding:6px 8px;font-weight:700;" />
+              </label>
+              <button type="button" class="btn btn-primary btn-sm" id="apply-total-equal-btn" title="Chia đều tổng điểm này cho tất cả câu hỏi">Chia đều</button>
+              <button type="button" class="btn btn-soft btn-sm" id="apply-total-scale-btn" title="Giữ nguyên tỉ lệ điểm hiện tại giữa các câu và quy về tổng điểm mới">Theo tỉ lệ</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-preset-total="10">= 10đ</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-preset-total="20">= 20đ</button>
+            </div>
+          </div>
+        </div>
+
         ${questionsHtml}
 
         <div class="card">
@@ -2280,7 +2721,7 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
         </div>
 
         <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-          <button type="button" class="btn btn-secondary" id="builder-cancel-btn">Hủy bỏ</button>
+          <button type="button" class="btn btn-exit" id="builder-cancel-btn">Thoát / Hủy bỏ</button>
           <button type="button" class="btn btn-primary btn-lg" id="builder-save-bottom-btn">Lưu toàn bộ đề thi</button>
         </div>
       </div>
@@ -2296,20 +2737,37 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
       typeSpecificHtml = `
         <div style="display:flex;flex-direction:column;gap:8px;">
           ${q.config.options
-            .map(
-              (opt, oIdx) => `
-              <div style="display:flex;align-items:center;gap:8px;">
-                <input type="radio" name="correct_${qIdx}" value="${escapeHtml(opt.id)}" ${q.config.correctOptionId === opt.id ? 'checked' : ''} data-sc-correct="${qIdx}" title="Đặt làm đáp án đúng" />
-                <span class="option-badge">${escapeHtml(opt.id)}</span>
-                <input class="input" value="${escapeHtml(opt.text)}" placeholder="Đáp án ${escapeHtml(opt.id)}" data-sc-opt="${qIdx}:${oIdx}" />
+            .map((opt, oIdx) => {
+              const optImg = opt.imageUrl || '';
+              return `
+              <div class="builder-item-block">
+                <div class="builder-item-row">
+                  <input type="radio" name="correct_${qIdx}" value="${escapeHtml(opt.id)}" ${q.config.correctOptionId === opt.id ? 'checked' : ''} data-sc-correct="${qIdx}" title="Đặt làm đáp án đúng" />
+                  <span class="option-badge">${escapeHtml(opt.id)}</span>
+                  <input class="input" value="${escapeHtml(opt.text)}" placeholder="Đáp án ${escapeHtml(opt.id)} (có thể bỏ trống nếu dùng ảnh)" data-sc-opt="${qIdx}:${oIdx}" />
+                  <label class="btn btn-soft btn-sm" style="cursor:pointer;" title="Chèn ảnh cho đáp án ${escapeHtml(opt.id)}">
+                    + Ảnh
+                    <input type="file" accept="image/*" hidden data-sc-img-file="${qIdx}:${oIdx}" />
+                  </label>
+                  ${
+                    q.config.options.length > 2
+                      ? `<button type="button" class="btn btn-danger btn-sm" data-sc-remove="${qIdx}:${oIdx}">Xóa</button>`
+                      : ''
+                  }
+                </div>
                 ${
-                  q.config.options.length > 2
-                    ? `<button type="button" class="btn btn-danger btn-sm" data-sc-remove="${qIdx}:${oIdx}">Xóa</button>`
+                  isSafeImageUrl(optImg)
+                    ? `
+                    <div class="builder-mini-img-wrap">
+                      <img src="${escapeHtml(optImg)}" alt="Ảnh đáp án ${escapeHtml(opt.id)}" class="builder-mini-img" />
+                      <button type="button" class="btn btn-danger btn-sm" data-sc-img-clear="${qIdx}:${oIdx}">Xóa ảnh</button>
+                    </div>
+                  `
                     : ''
                 }
               </div>
-            `
-            )
+            `;
+            })
             .join('')}
           ${
             q.config.options.length < 8
@@ -2351,19 +2809,31 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
             <div class="builder-subbox">
               <strong>Cột A (Bên trái - ${q.config.leftItems.length} mục)</strong>
               ${q.config.leftItems
-                .map(
-                  (l, lIdx) => `
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <span class="match-num-badge">${lIdx + 1}</span>
-                    <input class="input" value="${escapeHtml(l.text)}" placeholder="Mục cột A #${lIdx + 1}" data-m-left="${qIdx}:${lIdx}" />
+                .map((l, lIdx) => {
+                  const lImg = l.imageUrl || '';
+                  return `
+                  <div class="builder-item-block">
+                    <div class="builder-item-row">
+                      <span class="match-num-badge">${lIdx + 1}</span>
+                      <input class="input" value="${escapeHtml(l.text)}" placeholder="Mục cột A #${lIdx + 1} (hoặc chèn ảnh)" data-m-left="${qIdx}:${lIdx}" />
+                      <label class="btn btn-soft btn-sm" style="cursor:pointer;" title="Chèn ảnh cho mục Cột A">
+                        + Ảnh
+                        <input type="file" accept="image/*" hidden data-m-left-img-file="${qIdx}:${lIdx}" />
+                      </label>
+                      ${
+                        q.config.leftItems.length > 2
+                          ? `<button type="button" class="btn btn-danger btn-sm" data-m-rm-left="${qIdx}:${lIdx}">×</button>`
+                          : ''
+                      }
+                    </div>
                     ${
-                      q.config.leftItems.length > 2
-                        ? `<button type="button" class="btn btn-danger btn-sm" data-m-rm-left="${qIdx}:${lIdx}">×</button>`
+                      isSafeImageUrl(lImg)
+                        ? `<div class="builder-mini-img-wrap"><img src="${escapeHtml(lImg)}" alt="Ảnh cột A" class="builder-mini-img" /><button type="button" class="btn btn-danger btn-sm" data-m-left-img-clear="${qIdx}:${lIdx}">Xóa ảnh</button></div>`
                         : ''
                     }
                   </div>
-                `
-                )
+                `;
+                })
                 .join('')}
               ${
                 q.config.leftItems.length < 8
@@ -2375,19 +2845,31 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
             <div class="builder-subbox">
               <strong>Cột B (Bên phải - ${q.config.rightItems.length} mục)</strong>
               ${q.config.rightItems
-                .map(
-                  (r, rIdx) => `
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <span class="match-num-badge">${rightLetter(rIdx)}</span>
-                    <input class="input" value="${escapeHtml(r.text)}" placeholder="Lựa chọn cột B ${rightLetter(rIdx)}" data-m-right="${qIdx}:${rIdx}" />
+                .map((r, rIdx) => {
+                  const rImg = r.imageUrl || '';
+                  return `
+                  <div class="builder-item-block">
+                    <div class="builder-item-row">
+                      <span class="match-num-badge">${rightLetter(rIdx)}</span>
+                      <input class="input" value="${escapeHtml(r.text)}" placeholder="Lựa chọn cột B ${rightLetter(rIdx)} (hoặc chèn ảnh)" data-m-right="${qIdx}:${rIdx}" />
+                      <label class="btn btn-soft btn-sm" style="cursor:pointer;" title="Chèn ảnh cho mục Cột B">
+                        + Ảnh
+                        <input type="file" accept="image/*" hidden data-m-right-img-file="${qIdx}:${rIdx}" />
+                      </label>
+                      ${
+                        q.config.rightItems.length > 2
+                          ? `<button type="button" class="btn btn-danger btn-sm" data-m-rm-right="${qIdx}:${rIdx}">×</button>`
+                          : ''
+                      }
+                    </div>
                     ${
-                      q.config.rightItems.length > 2
-                        ? `<button type="button" class="btn btn-danger btn-sm" data-m-rm-right="${qIdx}:${rIdx}">×</button>`
+                      isSafeImageUrl(rImg)
+                        ? `<div class="builder-mini-img-wrap"><img src="${escapeHtml(rImg)}" alt="Ảnh cột B" class="builder-mini-img" /><button type="button" class="btn btn-danger btn-sm" data-m-right-img-clear="${qIdx}:${rIdx}">Xóa ảnh</button></div>`
                         : ''
                     }
                   </div>
-                `
-                )
+                `;
+                })
                 .join('')}
               ${
                 q.config.rightItems.length < 8
@@ -2459,7 +2941,7 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
             </select>
             <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;">
               <span>Điểm:</span>
-              <input type="number" step="0.25" min="0.25" max="100" class="input" style="width:86px;padding:6px 8px;font-weight:700;" value="${q.points}" data-q-points="${qIdx}" />
+              <input type="number" step="0.01" min="0.01" max="100" class="input" style="width:86px;padding:6px 8px;font-weight:700;" value="${q.points}" data-q-points="${qIdx}" />
             </label>
           </div>
           <div class="toolbar-group">
@@ -2499,21 +2981,53 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
     document.getElementById('builder-back-btn').addEventListener('click', onCancel);
     document.getElementById('builder-cancel-btn').addEventListener('click', onCancel);
 
-    document.getElementById('equalize-10-btn').addEventListener('click', () => {
-      const n = exam.questions.length;
-      if (n === 0) return;
-      const base = Math.floor((10 / n) * 100) / 100;
-      let sum = 0;
-      exam.questions.forEach((q, idx) => {
-        if (idx < n - 1) {
-          q.points = base;
-          sum += base;
-        } else {
-          q.points = Math.round((10 - sum) * 100) / 100;
+    document.getElementById('builder-upload-docx-btn')?.addEventListener('click', () => {
+      openDocxImportModal((importedExam) => {
+        if (!exam.id && !exam.title.trim()) {
+          exam.title = importedExam.title;
         }
+        if (!exam.id && !exam.code.trim() && importedExam.code) {
+          exam.code = importedExam.code;
+        }
+        if (importedExam.subject) exam.subject = importedExam.subject;
+        if (importedExam.durationMinutes >= 0) exam.durationMinutes = importedExam.durationMinutes;
+        exam.questions = importedExam.questions;
+        render();
       });
-      render();
-      showToast('Đã chia đều tổng điểm = 10 điểm!', 'success');
+    });
+
+    const applyTargetTotalScore = (targetVal, mode = 'equal') => {
+      try {
+        const applied = distributeExamTotalPoints(exam.questions, targetVal, mode);
+        render();
+        showToast(
+          mode === 'scale'
+            ? `Đã quy đổi điểm theo tỉ lệ về tổng ${applied} điểm!`
+            : `Đã chia đều tổng điểm = ${applied} điểm!`,
+          'success'
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+
+    const targetTotalInput = document.getElementById('ex-target-total');
+    document.getElementById('apply-total-equal-btn')?.addEventListener('click', () => {
+      applyTargetTotalScore(targetTotalInput?.value, 'equal');
+    });
+    document.getElementById('apply-total-scale-btn')?.addEventListener('click', () => {
+      applyTargetTotalScore(targetTotalInput?.value, 'scale');
+    });
+    targetTotalInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        applyTargetTotalScore(targetTotalInput.value, 'equal');
+      }
+    });
+    app.querySelectorAll('[data-preset-total]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyTargetTotalScore(Number(btn.dataset.presetTotal), 'equal');
+      });
     });
 
     document.getElementById('ex-title').addEventListener('input', (e) => (exam.title = e.target.value));
@@ -2531,6 +3045,13 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
     app.querySelectorAll('input[name="ex_cls_mode"]').forEach((r) => {
       r.addEventListener('change', () => {
         exam.allowedClassMode = r.value;
+        render();
+      });
+    });
+
+    app.querySelectorAll('input[name="ex_attempt_mode"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        exam.allowMultipleAttempts = r.value === 'multiple';
         render();
       });
     });
@@ -2572,9 +3093,18 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
       inp.addEventListener('input', () => {
         const idx = Number(inp.dataset.qPoints);
         exam.questions[idx].points = Number(inp.value) || 0;
+        const curTotal = totalPoints();
         const chip = document.getElementById('builder-summary-chip');
         if (chip) {
-          chip.textContent = `${exam.questions.length} câu hỏi • Tổng ${totalPoints()} điểm`;
+          chip.textContent = `${exam.questions.length} câu hỏi • Tổng ${curTotal} điểm`;
+        }
+        const totalBadge = document.getElementById('builder-total-badge');
+        if (totalBadge) {
+          totalBadge.textContent = `${curTotal} điểm (${exam.questions.length} câu)`;
+        }
+        const targetInp = document.getElementById('ex-target-total');
+        if (targetInp && document.activeElement !== targetInp) {
+          targetInp.value = String(curTotal);
         }
       });
     });
@@ -2614,6 +3144,9 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
         const file = fileInp.files?.[0];
         if (!file) return;
         const idx = Number(fileInp.dataset.qImgFile);
+        const labelBtn = fileInp.closest('label');
+        fileInp.disabled = true;
+        labelBtn?.classList.add('is-busy');
         try {
           const dataUrl = await compressImageFileToDataUrl(file);
           exam.questions[idx].imageUrl = dataUrl;
@@ -2623,6 +3156,9 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
           showToast('Đã chèn ảnh vào câu hỏi!', 'success');
         } catch (err) {
           showToast(err.message, 'error');
+        } finally {
+          fileInp.disabled = false;
+          labelBtn?.classList.remove('is-busy');
         }
       });
     });
@@ -2676,6 +3212,36 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
       inp.addEventListener('input', () => {
         const [qIdx, oIdx] = inp.dataset.scOpt.split(':').map(Number);
         exam.questions[qIdx].config.options[oIdx].text = inp.value;
+      });
+    });
+
+    app.querySelectorAll('[data-sc-img-file]').forEach((fileInp) => {
+      fileInp.addEventListener('change', async () => {
+        const file = fileInp.files?.[0];
+        if (!file) return;
+        const [qIdx, oIdx] = fileInp.dataset.scImgFile.split(':').map(Number);
+        const labelBtn = fileInp.closest('label');
+        fileInp.disabled = true;
+        labelBtn?.classList.add('is-busy');
+        try {
+          const dataUrl = await compressImageFileToDataUrl(file, { maxDim: 420, quality: 0.74 });
+          exam.questions[qIdx].config.options[oIdx].imageUrl = dataUrl;
+          render();
+          showToast('Đã chèn ảnh vào đáp án!', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          fileInp.disabled = false;
+          labelBtn?.classList.remove('is-busy');
+        }
+      });
+    });
+
+    app.querySelectorAll('[data-sc-img-clear]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [qIdx, oIdx] = btn.dataset.scImgClear.split(':').map(Number);
+        delete exam.questions[qIdx].config.options[oIdx].imageUrl;
+        render();
       });
     });
 
@@ -2736,6 +3302,66 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
       inp.addEventListener('input', () => {
         const [qIdx, rIdx] = inp.dataset.mRight.split(':').map(Number);
         exam.questions[qIdx].config.rightItems[rIdx].text = inp.value;
+      });
+    });
+
+    app.querySelectorAll('[data-m-left-img-file]').forEach((fileInp) => {
+      fileInp.addEventListener('change', async () => {
+        const file = fileInp.files?.[0];
+        if (!file) return;
+        const [qIdx, lIdx] = fileInp.dataset.mLeftImgFile.split(':').map(Number);
+        const labelBtn = fileInp.closest('label');
+        fileInp.disabled = true;
+        labelBtn?.classList.add('is-busy');
+        try {
+          const dataUrl = await compressImageFileToDataUrl(file, { maxDim: 380, quality: 0.72 });
+          exam.questions[qIdx].config.leftItems[lIdx].imageUrl = dataUrl;
+          render();
+          showToast('Đã chèn ảnh vào mục Cột A!', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          fileInp.disabled = false;
+          labelBtn?.classList.remove('is-busy');
+        }
+      });
+    });
+
+    app.querySelectorAll('[data-m-left-img-clear]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [qIdx, lIdx] = btn.dataset.mLeftImgClear.split(':').map(Number);
+        delete exam.questions[qIdx].config.leftItems[lIdx].imageUrl;
+        render();
+      });
+    });
+
+    app.querySelectorAll('[data-m-right-img-file]').forEach((fileInp) => {
+      fileInp.addEventListener('change', async () => {
+        const file = fileInp.files?.[0];
+        if (!file) return;
+        const [qIdx, rIdx] = fileInp.dataset.mRightImgFile.split(':').map(Number);
+        const labelBtn = fileInp.closest('label');
+        fileInp.disabled = true;
+        labelBtn?.classList.add('is-busy');
+        try {
+          const dataUrl = await compressImageFileToDataUrl(file, { maxDim: 380, quality: 0.72 });
+          exam.questions[qIdx].config.rightItems[rIdx].imageUrl = dataUrl;
+          render();
+          showToast('Đã chèn ảnh vào mục Cột B!', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          fileInp.disabled = false;
+          labelBtn?.classList.remove('is-busy');
+        }
+      });
+    });
+
+    app.querySelectorAll('[data-m-right-img-clear]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [qIdx, rIdx] = btn.dataset.mRightImgClear.split(':').map(Number);
+        delete exam.questions[qIdx].config.rightItems[rIdx].imageUrl;
+        render();
       });
     });
 
@@ -2811,32 +3437,166 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
       });
     });
 
-    const saveExam = async () => {
-      try {
-        if (exam.id) {
-          await apiRequest(`/api/teacher/exams/${encodeURIComponent(exam.id)}`, {
-            method: 'PUT',
-            body: exam,
-            auth: true,
-          });
-          showToast('Đã cập nhật đề thi thành công!', 'success');
-        } else {
-          const created = await apiRequest('/api/teacher/exams', {
-            method: 'POST',
-            body: exam,
-            auth: true,
-          });
-          showToast(`Đã tạo đề thi mới (Mã: ${created.code})!`, 'success');
-        }
-        onSaved();
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    };
+    const topSaveBtn = document.getElementById('builder-save-top-btn');
+    const bottomSaveBtn = document.getElementById('builder-save-bottom-btn');
+    const saveExam = () =>
+      withBusyButton(
+        [topSaveBtn, bottomSaveBtn],
+        async () => {
+          try {
+            if (exam.id) {
+              await apiRequest(`/api/teacher/exams/${encodeURIComponent(exam.id)}`, {
+                method: 'PUT',
+                body: exam,
+                auth: true,
+              });
+              showToast('Đã cập nhật đề thi thành công!', 'success');
+            } else {
+              const created = await apiRequest('/api/teacher/exams', {
+                method: 'POST',
+                body: exam,
+                auth: true,
+              });
+              showToast(`Đã tạo đề thi mới (Mã: ${created.code})!`, 'success');
+            }
+            onSaved();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        },
+        'Đang lưu đề...'
+      );
 
-    document.getElementById('builder-save-top-btn').addEventListener('click', saveExam);
-    document.getElementById('builder-save-bottom-btn').addEventListener('click', saveExam);
+    topSaveBtn.addEventListener('click', saveExam);
+    bottomSaveBtn.addEventListener('click', saveExam);
   }
 
   render();
+}
+
+function openDocxImportModal(onApplyExam) {
+  let parsedDraft = null;
+
+  openModal({
+    title: 'Upload đề thi từ tệp Word (.docx)',
+    bodyHtml: `
+      <div class="docx-dropzone">
+        <div style="font-weight:700;font-size:15px;">Chọn tệp Word (.docx) chứa đề thi</div>
+        <div class="toolbar-group" style="justify-content:center;">
+          <label class="btn btn-primary" style="cursor:pointer;" id="docx-pick-label">
+            Chọn file .docx từ máy
+            <input type="file" id="docx-file-input" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden />
+          </label>
+          <button type="button" class="btn btn-soft" id="docx-sample-btn">Tải file Word mẫu (.docx)</button>
+        </div>
+        <div class="muted" style="font-size:12px;text-align:left;max-width:640px;">
+          Hỗ trợ tự động nhận diện cả 3 dạng câu (<strong>Trắc nghiệm A/B/C/D</strong>, <strong>Đúng/Sai</strong>, <strong>Ghép nối Cột A – Cột B</strong>) cùng <strong>hình ảnh trong câu hỏi và đáp án</strong>. Đánh dấu đáp án đúng bằng dấu <code>*</code> trước lựa chọn (VD: <code>*B.</code>), gạch chân/tô màu đỏ, hoặc dòng <code>Đáp án: ...</code>.
+        </div>
+      </div>
+
+      <div id="docx-preview-box"></div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-exit" data-modal-close>Đóng</button>
+      <button type="button" class="btn btn-primary" id="docx-apply-btn" disabled>Nạp vào trình soạn đề</button>
+    `,
+    onMount(dialog) {
+      const fileInp = dialog.querySelector('#docx-file-input');
+      const pickLabel = dialog.querySelector('#docx-pick-label');
+      const previewBox = dialog.querySelector('#docx-preview-box');
+      const applyBtn = dialog.querySelector('#docx-apply-btn');
+      const sampleBtn = dialog.querySelector('#docx-sample-btn');
+
+      sampleBtn.addEventListener('click', () => {
+        const bytes = buildSampleDocxBytes();
+        const blob = new Blob([bytes], {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        });
+        const u = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = u;
+        a.download = 'DeThiMau_TieuHoc.docx';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(u);
+      });
+
+      fileInp.addEventListener('change', async () => {
+        const file = fileInp.files?.[0];
+        if (!file) return;
+        if (!/\.docx$/i.test(file.name)) {
+          showToast('Vui lòng chọn đúng tệp định dạng .docx (Microsoft Word).', 'error');
+          return;
+        }
+        fileInp.disabled = true;
+        applyBtn.disabled = true;
+        pickLabel.classList.add('is-busy');
+        previewBox.innerHTML = `<div class="muted" style="padding:10px 0;">Đang đọc và phân tích đề thi từ Word...</div>`;
+
+        try {
+          const buf = await file.arrayBuffer();
+          const result = await parseDocxExamBuffer(buf, { fileName: file.name });
+          parsedDraft = {
+            ...createBlankExam(),
+            title: result.meta.title,
+            code: result.meta.code,
+            subject: result.meta.subject || 'Tin học Tiểu học',
+            description: result.meta.description || '',
+            durationMinutes: result.meta.durationMinutes ?? 15,
+            questions: result.questions,
+          };
+
+          const warningsHtml =
+            result.warnings.length > 0
+              ? `
+              <div class="review-box" style="background:var(--warning-bg);border-color:#f59e0b;color:#78350f;">
+                <strong>Lưu ý kiểm tra lại sau khi nạp (${result.warnings.length}):</strong>
+                <ul style="margin:6px 0 0;padding-left:18px;">
+                  ${result.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}
+                </ul>
+              </div>
+            `
+              : '';
+
+          previewBox.innerHTML = `
+            <div class="card" style="background:var(--theme-tint);border-color:var(--border-strong);box-shadow:none;">
+              <div style="font-weight:700;margin-bottom:6px;">Đã nhận diện đề thi: ${escapeHtml(parsedDraft.title)}</div>
+              <div class="meta-chips" style="margin-bottom:8px;">
+                ${parsedDraft.code ? `<span class="chip primary">Mã: ${escapeHtml(parsedDraft.code)}</span>` : ''}
+                <span class="chip success">${result.stats.totalQuestions} câu hỏi</span>
+                ${result.stats.singleChoiceCount > 0 ? `<span class="chip">${result.stats.singleChoiceCount} Trắc nghiệm</span>` : ''}
+                ${result.stats.trueFalseCount > 0 ? `<span class="chip">${result.stats.trueFalseCount} Đúng/Sai</span>` : ''}
+                ${result.stats.matchingCount > 0 ? `<span class="chip">${result.stats.matchingCount} Ghép nối</span>` : ''}
+                ${result.stats.imageCount > 0 ? `<span class="chip info">${result.stats.imageCount} hình ảnh</span>` : ''}
+              </div>
+              <div class="muted" style="font-size:12px;">
+                ${result.questions
+                  .slice(0, 5)
+                  .map((q, idx) => `<div>Câu ${idx + 1}: ${escapeHtml(q.prompt.slice(0, 80))}</div>`)
+                  .join('')}
+                ${result.questions.length > 5 ? `<div>... và ${result.questions.length - 5} câu tiếp theo</div>` : ''}
+              </div>
+            </div>
+            ${warningsHtml}
+          `;
+          applyBtn.disabled = false;
+        } catch (err) {
+          parsedDraft = null;
+          previewBox.innerHTML = `<div class="review-box" style="background:var(--danger-bg);border-color:#f87171;color:var(--danger);">${escapeHtml(err.message)}</div>`;
+        } finally {
+          fileInp.disabled = false;
+          pickLabel.classList.remove('is-busy');
+        }
+      });
+
+      applyBtn.addEventListener('click', () => {
+        if (!parsedDraft) return;
+        const chosen = parsedDraft;
+        closeModal();
+        onApplyExam(chosen);
+        showToast(`Đã nạp ${chosen.questions.length} câu hỏi từ file Word!`, 'success');
+      });
+    },
+  });
 }

@@ -1,5 +1,5 @@
-import { apiRequest } from './api.js';
-import { mountMatchingBoard, renderMatchingReviewHtml } from './matching.js';
+import { apiRequest } from './api.js?v=20261216d';
+import { mountMatchingBoard, renderMatchingReviewHtml } from './matching.js?v=20261216d';
 import {
   escapeHtml,
   formatDateTime,
@@ -8,7 +8,10 @@ import {
   statusChipHtml,
   showToast,
   confirmDialog,
+  DEFAULT_THEME_COLOR,
+  resolveThemeColor,
   applyThemeColor,
+  withBusyButton,
   saveExamDraft,
   loadExamDraft,
   clearExamDraft,
@@ -17,7 +20,8 @@ import {
   loadPendingSubmission,
   clearPendingSubmission,
   renderQuestionImageHtml,
-} from './utils.js';
+  renderInlineImageHtml,
+} from './utils.js?v=20261216d';
 
 const TRUE_TOKENS = new Set(['đ', 'd', 'đúng', 'đung', 'dúng', 'dung']);
 const FALSE_TOKENS = new Set(['s', 'sai']);
@@ -43,7 +47,7 @@ function previewTrueFalseInput(raw) {
  * @param {HTMLElement} app
  */
 export async function renderStudentHome(app) {
-  applyThemeColor('#5e35b1');
+  applyThemeColor(DEFAULT_THEME_COLOR);
   app.innerHTML = `
     <div class="form-container">
       <div class="card hero-card">
@@ -51,7 +55,7 @@ export async function renderStudentHome(app) {
         <h1>Bài Thi Lý Thuyết</h1>
         <form id="join-exam-form" class="code-join-row">
           <input id="join-code-input" class="input" placeholder="Nhập mã đề thi..." maxlength="24" required />
-          <button type="submit" class="btn btn-primary">Vào thi</button>
+          <button type="submit" class="btn btn-primary" id="join-exam-btn">Vào thi</button>
         </form>
       </div>
 
@@ -70,16 +74,67 @@ export async function renderStudentHome(app) {
     e.preventDefault();
     const code = document.getElementById('join-code-input').value.trim().toUpperCase();
     if (!code) return;
+    const btn = document.getElementById('join-exam-btn');
+    if (btn) btn.disabled = true;
     window.location.hash = `#/exam/${encodeURIComponent(code)}`;
   });
 
-  document.getElementById('refresh-exams-btn').addEventListener('click', loadOpenExams);
+  const refreshBtn = document.getElementById('refresh-exams-btn');
+  refreshBtn.addEventListener('click', () =>
+    withBusyButton(refreshBtn, () => loadOpenExams({ forceNetwork: true }), 'Đang tải...')
+  );
   await loadOpenExams();
 }
 
-const EXAMS_LIST_CACHE_KEY = 'cache_public_exams_v1';
-const EXAM_PREFETCH_PREFIX = 'cache_public_exam_v1_';
-const EXAM_PREFETCH_TTL_MS = 45000;
+const EXAMS_LIST_CACHE_KEY = 'cache_public_exams_v2';
+const EXAMS_LIST_DISPLAY_TTL_MS = 15 * 60 * 1000;
+const EXAMS_LIST_GATE_FAST_TTL_MS = 90 * 1000;
+const EXAM_PREFETCH_PREFIX = 'cache_public_exam_v2_';
+const EXAM_PREFETCH_TTL_MS = 60000;
+
+function readCachedExamsListRecord() {
+  try {
+    const raw = localStorage.getItem(EXAMS_LIST_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { fetchedAt: 0, exams: parsed };
+    }
+    if (!parsed || !Array.isArray(parsed.exams)) return null;
+    if (Date.now() - Number(parsed.fetchedAt || 0) > EXAMS_LIST_DISPLAY_TTL_MS) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedExamsListRecord(exams) {
+  try {
+    localStorage.setItem(
+      EXAMS_LIST_CACHE_KEY,
+      JSON.stringify({ fetchedAt: Date.now(), exams: exams || [] })
+    );
+  } catch {
+    // Ignore storage quota overflow
+  }
+}
+
+function readFreshCachedExamSummary(codeOrId) {
+  const rec = readCachedExamsListRecord();
+  if (!rec || Date.now() - Number(rec.fetchedAt || 0) > EXAMS_LIST_GATE_FAST_TTL_MS) {
+    return null;
+  }
+  const key = String(codeOrId || '').trim().toUpperCase();
+  if (!key) return null;
+  const found = rec.exams.find(
+    (e) =>
+      String(e.code || '').trim().toUpperCase() === key ||
+      String(e.id || '').trim().toUpperCase() === key
+  );
+  if (!found || !Array.isArray(found.allowedClasses)) return null;
+  if (!found.allowedClasses.every((c) => Array.isArray(c.students))) return null;
+  return found;
+}
 
 function readCachedExamPayload(codeOrId) {
   try {
@@ -114,31 +169,43 @@ function writeCachedExamPayload(payload) {
 
 function clearCachedExamPayload(exam) {
   try {
-    sessionStorage.removeItem(EXAMS_LIST_CACHE_KEY);
+    localStorage.removeItem(EXAMS_LIST_CACHE_KEY);
+    localStorage.removeItem('exam_tc_v2_exams');
+    sessionStorage.removeItem('cache_public_exams_v1');
+    const tcSubKeys = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith('exam_tc_v2_subs_')) tcSubKeys.push(k);
+    }
+    tcSubKeys.forEach((k) => sessionStorage.removeItem(k));
     if (!exam) return;
     [exam.code, exam.id].forEach((k) => {
       const clean = String(k || '').trim().toUpperCase();
-      if (clean) sessionStorage.removeItem(`${EXAM_PREFETCH_PREFIX}${clean}`);
+      if (clean) {
+        sessionStorage.removeItem(`${EXAM_PREFETCH_PREFIX}${clean}`);
+        sessionStorage.removeItem(`cache_public_exam_v1_${clean}`);
+      }
     });
   } catch {}
+}
+
+function triggerExamPrefetch(examCode) {
+  const clean = String(examCode || '').trim();
+  if (!clean || readCachedExamPayload(clean)) return;
+  apiRequest(`/api/exams/${encodeURIComponent(clean)}`)
+    .then((payload) => writeCachedExamPayload(payload))
+    .catch(() => {});
 }
 
 function prefetchTopExam(exams) {
   if (!Array.isArray(exams) || exams.length === 0) return;
   const target = exams.find((e) => e.allowedClasses && e.allowedClasses.length > 0) || exams[0];
   if (!target?.code || readCachedExamPayload(target.code)) return;
-  // Stagger slightly so 40 classroom devices don't prefetch on the exact same millisecond
-  const jitterMs = 60 + Math.floor(Math.random() * 280);
-  setTimeout(async () => {
+  const jitterMs = 20 + Math.floor(Math.random() * 110);
+  setTimeout(() => {
     const h = window.location.hash || '#/';
     if (h && h !== '#' && h !== '#/') return;
-    if (readCachedExamPayload(target.code)) return;
-    try {
-      const payload = await apiRequest(`/api/exams/${encodeURIComponent(target.code)}`);
-      writeCachedExamPayload(payload);
-    } catch {
-      // Ignore silent background prefetch failure
-    }
+    triggerExamPrefetch(target.code);
   }, jitterMs);
 }
 
@@ -153,13 +220,14 @@ function renderExamsGridHtml(exams) {
 
   return exams
     .map((ex) => {
+      const cardColor = resolveThemeColor(ex.themeColor);
       const openClassBadges =
         ex.allowedClasses && ex.allowedClasses.length > 0
           ? `<span class="chip success">Lớp đang thi: ${ex.allowedClasses.map((c) => escapeHtml(c.name)).join(', ')}</span>`
           : `<span class="chip warning">Chưa mở lớp nào vào thi</span>`;
 
       return `
-        <div class="card exam-list-card" style="border-top-color:${escapeHtml(ex.themeColor)}">
+        <div class="card exam-list-card" style="border-top-color:${escapeHtml(cardColor)}">
           <div>
             <div class="meta-chips" style="margin-bottom:8px;">
               <span class="chip primary">Mã: ${escapeHtml(ex.code)}</span>
@@ -172,10 +240,18 @@ function renderExamsGridHtml(exams) {
               <span class="chip">${ex.questionCount} câu hỏi</span>
               <span class="chip">${ex.totalPoints} điểm</span>
               <span class="chip">${ex.durationMinutes > 0 ? `${ex.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
+              ${
+                ex.allowMultipleAttempts
+                  ? '<span class="chip info">Làm nhiều lần</span>'
+                  : '<span class="chip">Thi 1 lần</span>'
+              }
             </div>
           </div>
           <div>
-            <a href="#/exam/${encodeURIComponent(ex.code)}" class="btn btn-primary" style="width:100%;background:${escapeHtml(ex.themeColor)};">
+            <a href="#/exam/${encodeURIComponent(ex.code)}"
+               data-prefetch-exam="${escapeHtml(ex.code)}"
+               class="btn btn-primary"
+               style="width:100%;background:${escapeHtml(cardColor)};border-color:${escapeHtml(cardColor)};">
               Chọn lớp &amp; Làm bài
             </a>
           </div>
@@ -185,37 +261,42 @@ function renderExamsGridHtml(exams) {
     .join('');
 }
 
-async function loadOpenExams() {
+function bindExamCardPrefetchEvents(listEl) {
+  if (!listEl) return;
+  listEl.querySelectorAll('[data-prefetch-exam]').forEach((link) => {
+    const warm = () => triggerExamPrefetch(link.dataset.prefetchExam);
+    link.addEventListener('mouseenter', warm, { once: true });
+    link.addEventListener('focus', warm, { once: true });
+    link.addEventListener('touchstart', warm, { once: true, passive: true });
+  });
+}
+
+async function loadOpenExams({ forceNetwork = false } = {}) {
   const listEl = document.getElementById('open-exams-list');
   if (!listEl) return;
 
-  // Instant render from session cache (stale-while-revalidate)
+  // Instant 0ms render from persistent localStorage cache (stale-while-revalidate)
   let hadCache = false;
-  try {
-    const cachedRaw = sessionStorage.getItem(EXAMS_LIST_CACHE_KEY);
-    if (cachedRaw) {
-      const cached = JSON.parse(cachedRaw);
-      if (Array.isArray(cached)) {
-        listEl.innerHTML = renderExamsGridHtml(cached);
-        hadCache = true;
-      }
+  if (!forceNetwork) {
+    const cachedRec = readCachedExamsListRecord();
+    if (cachedRec && Array.isArray(cachedRec.exams)) {
+      listEl.innerHTML = renderExamsGridHtml(cachedRec.exams);
+      bindExamCardPrefetchEvents(listEl);
+      hadCache = true;
     }
-  } catch {
-    // Ignore cache parse error
   }
 
   try {
-    const data = await apiRequest('/api/exams');
+    const data = await apiRequest('/api/exams', { noDedup: forceNetwork });
     const exams = data.exams || [];
-    try {
-      sessionStorage.setItem(EXAMS_LIST_CACHE_KEY, JSON.stringify(exams));
-    } catch {
-      // Ignore storage quota
+    writeCachedExamsListRecord(exams);
+    if (listEl.isConnected) {
+      listEl.innerHTML = renderExamsGridHtml(exams);
+      bindExamCardPrefetchEvents(listEl);
     }
-    listEl.innerHTML = renderExamsGridHtml(exams);
     prefetchTopExam(exams);
   } catch (err) {
-    if (!hadCache) {
+    if (!hadCache && listEl.isConnected) {
       listEl.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
     }
   }
@@ -226,15 +307,47 @@ async function loadOpenExams() {
  * @param {HTMLElement} app
  * @param {string} codeOrId
  */
-export async function renderStudentExam(app, codeOrId) {
-  const prefetched = readCachedExamPayload(codeOrId);
+export async function renderStudentExam(app, codeOrId, { forceNetwork = false } = {}) {
+  const prefetched = !forceNetwork ? readCachedExamPayload(codeOrId) : null;
   let payload = prefetched?.payload || null;
   let examFetchedAt = prefetched?.fetchedAt || Date.now();
+  let questionsLoadPromise = null;
+  let questionsLoadError = null;
+
+  if (!payload && !forceNetwork) {
+    const fastSummary = readFreshCachedExamSummary(codeOrId);
+    if (fastSummary) {
+      const existingDraft = loadExamDraft(fastSummary.id);
+      const existingPending = loadPendingSubmission(fastSummary.id);
+      if (!existingDraft?.started && !existingPending?.payload?.studentId) {
+        // 0ms Instant Roster Picker Gate using roster bundled in /api/exams while questions fetch in parallel!
+        payload = {
+          exam: fastSummary,
+          allowedClasses: JSON.parse(JSON.stringify(fastSummary.allowedClasses)),
+          questions: [],
+        };
+      }
+    }
+  }
+
+  const renderExamOpenError = (err) => {
+    applyThemeColor(DEFAULT_THEME_COLOR);
+    app.innerHTML = `
+      <div class="form-container">
+        <div class="card empty-state">
+          <h2 style="margin-top:0;">Không thể mở bài thi</h2>
+          <p>${escapeHtml(err.message)}</p>
+          <a href="#/" class="btn btn-primary">Quay lại trang chủ</a>
+        </div>
+      </div>
+    `;
+  };
 
   if (!payload) {
     app.innerHTML = `<div class="form-container"><div class="card empty-state" id="exam-loading-msg">Đang tải đề thi và danh sách lớp...</div></div>`;
     try {
       payload = await apiRequest(`/api/exams/${encodeURIComponent(codeOrId)}`, {
+        noDedup: forceNetwork,
         onRetry(nextAttempt, total) {
           const msgEl = document.getElementById('exam-loading-msg');
           if (msgEl) {
@@ -245,36 +358,78 @@ export async function renderStudentExam(app, codeOrId) {
       examFetchedAt = Date.now();
       writeCachedExamPayload(payload);
     } catch (err) {
-      applyThemeColor('#5e35b1');
-      app.innerHTML = `
-        <div class="form-container">
-          <div class="card empty-state">
-            <h2 style="margin-top:0;">Không thể mở bài thi</h2>
-            <p>${escapeHtml(err.message)}</p>
-            <a href="#/" class="btn btn-primary">Quay lại trang chủ</a>
-          </div>
-        </div>
-      `;
+      renderExamOpenError(err);
       return;
     }
   }
 
-  const { exam, allowedClasses } = payload;
-  let questions = payload.questions;
+  const { exam } = payload;
+  let allowedClasses = payload.allowedClasses || [];
+  let questions = payload.questions || [];
   applyThemeColor(exam.themeColor);
 
-  // Restore draft ONLY if the previously selected student is still allowed and has NOT submitted yet
-  const savedDraft = loadExamDraft(exam.id);
   const allAllowedStudents = new Map();
-  for (const cls of allowedClasses) {
-    for (const stu of cls.students) {
-      allAllowedStudents.set(stu.id, { ...stu, classId: cls.id, className: cls.name, grade: cls.grade });
+  const rebuildAllowedStudentsMap = () => {
+    allAllowedStudents.clear();
+    for (const cls of allowedClasses) {
+      for (const stu of cls.students || []) {
+        allAllowedStudents.set(stu.id, {
+          ...stu,
+          classId: cls.id,
+          className: cls.name,
+          grade: cls.grade,
+        });
+      }
     }
+  };
+  rebuildAllowedStudentsMap();
+
+  if (questions.length === 0) {
+    questionsLoadPromise = apiRequest(`/api/exams/${encodeURIComponent(codeOrId)}`)
+      .then((fresh) => {
+        examFetchedAt = Date.now();
+        writeCachedExamPayload(fresh);
+        if (fresh.exam) {
+          exam.allowMultipleAttempts = Boolean(fresh.exam.allowMultipleAttempts);
+        }
+        questions = fresh.questions || [];
+        const prevSnap = JSON.stringify(allowedClasses);
+        allowedClasses = fresh.allowedClasses || allowedClasses;
+        rebuildAllowedStudentsMap();
+        if (!state.started && JSON.stringify(allowedClasses) !== prevSnap) {
+          if (state.studentId) {
+            const cur = allAllowedStudents.get(state.studentId);
+            if (!cur || (!exam.allowMultipleAttempts && cur.hasSubmitted)) {
+              state.studentId = '';
+            }
+          }
+          const h = decodeURIComponent((window.location.hash || '').replace(/^#\/exam\//, ''));
+          if (h.toUpperCase() === String(codeOrId).trim().toUpperCase()) {
+            renderRosterPickerGate();
+          }
+        }
+        return fresh;
+      })
+      .catch((err) => {
+        questionsLoadError = err;
+        if (!state.started) {
+          renderExamOpenError(err);
+        }
+        throw err;
+      })
+      .finally(() => {
+        questionsLoadPromise = null;
+      });
   }
 
+  // Restore draft ONLY if the previously selected student is still allowed (and hasn't submitted on 1-attempt exams)
+  const savedDraft = loadExamDraft(exam.id);
+
   const draftStudent = savedDraft?.studentId ? allAllowedStudents.get(savedDraft.studentId) : null;
-  const canResumeDraft = Boolean(savedDraft?.started && draftStudent && !draftStudent.hasSubmitted);
-  if (savedDraft?.started && (!draftStudent || draftStudent.hasSubmitted)) {
+  const canResumeDraft = Boolean(
+    savedDraft?.started && draftStudent && (exam.allowMultipleAttempts || !draftStudent.hasSubmitted)
+  );
+  if (savedDraft?.started && (!draftStudent || (!exam.allowMultipleAttempts && draftStudent.hasSubmitted))) {
     clearExamDraft(exam.id);
   }
   if (canResumeDraft && Array.isArray(savedDraft.questionsLayout) && savedDraft.questionsLayout.length === questions.length) {
@@ -355,15 +510,20 @@ export async function renderStudentExam(app, codeOrId) {
               <strong>Chưa mở lớp vào thi.</strong> Vui lòng đợi giáo viên mở lớp rồi bấm "Tải lại".
             </div>
             <div style="margin-top:16px;display:flex;gap:10px;">
-              <a href="#/" class="btn btn-secondary">Quay lại</a>
+              <a href="#/" class="btn btn-back">Quay lại</a>
               <button type="button" class="btn btn-primary" id="retry-roster-btn">Tải lại</button>
             </div>
           </div>
         </div>
       `;
-      document.getElementById('retry-roster-btn').addEventListener('click', () => {
-        renderStudentExam(app, codeOrId);
-      });
+      const retryRosterBtn = document.getElementById('retry-roster-btn');
+      retryRosterBtn.addEventListener('click', () =>
+        withBusyButton(
+          retryRosterBtn,
+          () => renderStudentExam(app, codeOrId, { forceNetwork: true }),
+          'Đang tải...'
+        )
+      );
       return;
     }
 
@@ -400,21 +560,24 @@ export async function renderStudentExam(app, codeOrId) {
               ${filteredStudents
                 .map((s, idx) => {
                   const isSelected = state.studentId === s.id;
+                  const isLocked = Boolean(s.hasSubmitted && !exam.allowMultipleAttempts);
+                  const subCount = Number(s.submissionCount) || (s.hasSubmitted ? 1 : 0);
                   return `
                     <button type="button"
                             class="student-pick-card ${isSelected ? 'selected' : ''}"
                             data-pick-student="${escapeHtml(s.id)}"
-                            ${s.hasSubmitted ? 'disabled' : ''}>
+                            ${isLocked ? 'disabled' : ''}>
                       <div style="font-weight:700;font-size:15px;">${idx + 1}. ${escapeHtml(s.fullName)}</div>
                       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                         ${s.studentCode ? `<span class="chip">${escapeHtml(s.studentCode)}</span>` : ''}
                         ${
-                          s.hasSubmitted
+                          isLocked
                             ? '<span class="chip success">Đã thi xong</span>'
-                            : isSelected
-                            ? '<span class="chip primary">Đang chọn</span>'
+                            : subCount > 0
+                            ? `<span class="chip info">Đã làm ${subCount} lần</span>`
                             : ''
                         }
+                        ${!isLocked && isSelected ? '<span class="chip primary">Đang chọn</span>' : ''}
                       </div>
                     </button>
                   `;
@@ -437,6 +600,11 @@ export async function renderStudentExam(app, codeOrId) {
             ${exam.subject ? `<span class="chip">${escapeHtml(exam.subject)}</span>` : ''}
             <span class="chip">${exam.questionCount} câu • ${exam.totalPoints} điểm</span>
             <span class="chip">${exam.durationMinutes > 0 ? `${exam.durationMinutes} phút` : 'Không giới hạn giờ'}</span>
+            ${
+              exam.allowMultipleAttempts
+                ? '<span class="chip info">Làm nhiều lần</span>'
+                : '<span class="chip">Thi 1 lần</span>'
+            }
           </div>
           <h1 class="exam-title">${escapeHtml(exam.title)}</h1>
           ${exam.description ? `<p class="exam-desc">${escapeHtml(exam.description)}</p>` : ''}
@@ -453,7 +621,7 @@ export async function renderStudentExam(app, codeOrId) {
           }
 
           <div class="gate-actions">
-            <a href="#/" class="btn btn-secondary">Quay lại</a>
+            <a href="#/" class="btn btn-back">Quay lại</a>
             <div class="gate-start-group">
               ${
                 chosenStu
@@ -494,7 +662,7 @@ export async function renderStudentExam(app, codeOrId) {
     app.querySelectorAll('[data-pick-student]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const stu = allAllowedStudents.get(btn.dataset.pickStudent);
-        if (!stu || stu.hasSubmitted) return;
+        if (!stu || (!exam.allowMultipleAttempts && stu.hasSubmitted)) return;
         state.studentId = stu.id;
         state.studentName = stu.fullName;
         state.studentClass = stu.className;
@@ -503,31 +671,53 @@ export async function renderStudentExam(app, codeOrId) {
       });
     });
 
-    document.getElementById('start-exam-btn').addEventListener('click', async () => {
-      if (!state.studentId) return;
-      // Skip redundant GET re-check within 2 minutes to prevent a 40-device spike on start;
-      // server submitExam always enforces the authoritative 409 no-retake lock anyway.
-      if (Date.now() - examFetchedAt >= 120000) {
-        const startBtn = document.getElementById('start-exam-btn');
-        if (startBtn) startBtn.disabled = true;
-        try {
-          const fresh = await apiRequest(
-            `/api/exams/${encodeURIComponent(exam.code)}?studentId=${encodeURIComponent(state.studentId)}`
-          );
-          if (Array.isArray(fresh.questions)) {
-            questions = fresh.questions;
+    const startBtn = document.getElementById('start-exam-btn');
+    startBtn.addEventListener('click', () =>
+      withBusyButton(
+        startBtn,
+        async () => {
+          if (!state.studentId) return;
+          if (questionsLoadPromise) {
+            try {
+              await questionsLoadPromise;
+            } catch {
+              return;
+            }
           }
-        } catch (err) {
-          showToast(err.message, 'error');
-          renderStudentExam(app, codeOrId);
-          return;
-        }
-      }
-      state.started = true;
-      state.startedAt = new Date().toISOString();
-      persistDraft();
-      renderExamForm();
-    });
+          if (questionsLoadError) {
+            renderExamOpenError(questionsLoadError);
+            return;
+          }
+          if (!Array.isArray(questions) || questions.length === 0 || Date.now() - examFetchedAt >= 120000) {
+            try {
+              const fresh = await apiRequest(
+                `/api/exams/${encodeURIComponent(exam.code)}?studentId=${encodeURIComponent(state.studentId)}`
+              );
+              if (Array.isArray(fresh.questions)) {
+                questions = fresh.questions;
+                examFetchedAt = Date.now();
+              }
+            } catch (err) {
+              showToast(err.message, 'error');
+              await renderStudentExam(app, codeOrId, { forceNetwork: true });
+              return;
+            }
+          }
+          const latestStu = allAllowedStudents.get(state.studentId);
+          if (!latestStu || (!exam.allowMultipleAttempts && latestStu.hasSubmitted)) {
+            showToast('Học sinh này đã nộp bài thi rồi, không được làm bài lại!', 'error');
+            state.studentId = '';
+            renderRosterPickerGate();
+            return;
+          }
+          state.started = true;
+          state.startedAt = new Date().toISOString();
+          persistDraft();
+          renderExamForm();
+        },
+        'Đang mở đề...'
+      )
+    );
   }
 
   function renderExamForm() {
@@ -549,7 +739,10 @@ export async function renderStudentExam(app, codeOrId) {
                   <label class="option-row ${selectedId === opt.id ? 'selected' : ''}">
                     <input type="radio" name="q_${escapeHtml(q.id)}" value="${escapeHtml(opt.id)}" ${selectedId === opt.id ? 'checked' : ''} />
                     <span class="option-badge">${String.fromCharCode(65 + optIdx)}</span>
-                    <span class="option-text">${escapeHtml(opt.text)}</span>
+                    <span class="option-content">
+                      ${opt.text ? `<span class="option-text">${escapeHtml(opt.text)}</span>` : ''}
+                      ${renderInlineImageHtml(opt.imageUrl, `Hình đáp án ${String.fromCharCode(65 + optIdx)}`)}
+                    </span>
                   </label>
                 `
                 )
@@ -742,10 +935,13 @@ export async function renderStudentExam(app, codeOrId) {
 
     if (!isAutoSubmit) {
       const unanswered = questions.filter((q) => !isQuestionAnswered(q)).length;
+      const policyNote = exam.allowMultipleAttempts
+        ? 'Bài thi này cho phép làm nhiều lần.'
+        : 'Sau khi nộp sẽ KHÔNG thể làm lại.';
       const msg =
         unanswered > 0
-          ? `Em còn ${unanswered} câu chưa trả lời. Sau khi nộp sẽ KHÔNG thể làm lại. Em có chắc muốn nộp bài không?`
-          : 'Em đã trả lời hết các câu hỏi. Sau khi nộp sẽ KHÔNG thể làm lại. Xác nhận nộp bài ngay?';
+          ? `Em còn ${unanswered} câu chưa trả lời. ${policyNote} Em có chắc muốn nộp bài không?`
+          : `Em đã trả lời hết các câu hỏi. ${policyNote} Xác nhận nộp bài ngay?`;
       const confirmed = await confirmDialog('Xác nhận nộp bài', msg, 'Nộp bài');
       if (!confirmed) return;
     }
@@ -754,6 +950,8 @@ export async function renderStudentExam(app, codeOrId) {
     const btn = document.getElementById('submit-exam-btn');
     if (btn) {
       btn.disabled = true;
+      btn.dataset.busy = '1';
+      btn.classList.add('is-busy');
       btn.textContent = 'Đang nộp bài...';
     }
 
@@ -809,6 +1007,8 @@ export async function renderStudentExam(app, codeOrId) {
     } catch (err) {
       state.submitting = false;
       if (btn) {
+        btn.classList.remove('is-busy');
+        delete btn.dataset.busy;
         btn.disabled = false;
         btn.textContent = 'Nộp bài';
       }
@@ -846,18 +1046,20 @@ export async function renderStudentExam(app, codeOrId) {
       </div>
     `;
 
-    banner.querySelector('#retry-pending-btn').addEventListener('click', async () => {
-      const rBtn = banner.querySelector('#retry-pending-btn');
-      rBtn.disabled = true;
-      rBtn.textContent = 'Đang gửi lại...';
-      try {
-        await retryFn(submitPayload);
-      } catch (retryErr) {
-        rBtn.disabled = false;
-        rBtn.textContent = 'Thử gửi lại ngay';
-        showToast(retryErr.message, 'error');
-      }
-    });
+    const retryPendingBtn = banner.querySelector('#retry-pending-btn');
+    retryPendingBtn.addEventListener('click', () =>
+      withBusyButton(
+        retryPendingBtn,
+        async () => {
+          try {
+            await retryFn(submitPayload);
+          } catch (retryErr) {
+            showToast(retryErr.message, 'error');
+          }
+        },
+        'Đang gửi lại...'
+      )
+    );
 
     banner.querySelector('#download-backup-btn').addEventListener('click', () => {
       const backup = {
@@ -884,7 +1086,7 @@ export async function renderStudentExam(app, codeOrId) {
   const pending = loadPendingSubmission(exam.id);
   if (pending && pending.payload && pending.payload.studentId) {
     const stuStillOpen = allAllowedStudents.get(pending.payload.studentId);
-    if (stuStillOpen && !stuStillOpen.hasSubmitted) {
+    if (stuStillOpen && (exam.allowMultipleAttempts || !stuStillOpen.hasSubmitted)) {
       state.started = true;
       state.startedAt = pending.payload.startedAt || state.startedAt;
       state.attemptId = pending.payload.attemptId || state.attemptId;
@@ -911,7 +1113,7 @@ export async function renderStudentExam(app, codeOrId) {
  * @param {string} submissionId
  */
 export async function renderStudentResult(app, submissionId) {
-  applyThemeColor('#5e35b1');
+  applyThemeColor(DEFAULT_THEME_COLOR);
   let result = null;
   try {
     const cached = sessionStorage.getItem(`last_result_${submissionId}`);
@@ -952,8 +1154,13 @@ export async function renderStudentResult(app, submissionId) {
           <p class="muted">
             Toàn bộ bài làm của em đã được lưu lại trên máy Giáo viên lúc ${escapeHtml(formatDateTime(result.submittedAt))}.
           </p>
-          <div style="margin-top:16px;">
+          <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;">
             <a href="#/" class="btn btn-primary">Về trang chủ</a>
+            ${
+              result.allowMultipleAttempts && result.examCode
+                ? `<a href="#/exam/${encodeURIComponent(result.examCode)}" class="btn btn-soft" id="retake-exam-btn">Làm lại bài thi này</a>`
+                : ''
+            }
           </div>
         </div>
       </div>
@@ -994,6 +1201,11 @@ export async function renderStudentResult(app, submissionId) {
 
         <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;" class="no-print">
           <a href="#/" class="btn btn-primary">Về trang chủ</a>
+          ${
+            result.allowMultipleAttempts && result.examCode
+              ? `<a href="#/exam/${encodeURIComponent(result.examCode)}" class="btn btn-soft" id="retake-exam-btn">Làm lại bài thi này</a>`
+              : ''
+          }
           <button type="button" class="btn btn-secondary" onclick="window.print()">In kết quả</button>
         </div>
       </div>
@@ -1035,7 +1247,10 @@ export function renderReviewItemsHtml(items) {
                 return `
                   <div class="option-row ${cls}" style="cursor:default;">
                     <span class="option-badge">${escapeHtml(opt.id)}</span>
-                    <span class="option-text">${escapeHtml(opt.text)}</span>
+                    <span class="option-content">
+                      ${opt.text ? `<span class="option-text">${escapeHtml(opt.text)}</span>` : ''}
+                      ${renderInlineImageHtml(opt.imageUrl, `Hình đáp án ${opt.id}`, 'ans-image-sm')}
+                    </span>
                     ${tag}
                   </div>
                 `;

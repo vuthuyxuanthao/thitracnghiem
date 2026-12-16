@@ -239,31 +239,52 @@ async function singleFetchAttempt(url, options) {
   }
 }
 
+const inFlightGetRequests = new Map();
+
 /**
- * Execute an API call with automatic jittered exponential-backoff retries
- * for transient network failures or busy-lock contention (10-40 concurrent students).
+ * Execute an API call with in-flight GET deduplication and automatic jittered
+ * exponential-backoff retries for transient network failures or busy-lock contention.
  * @param {string} url
- * @param {{ method?: string, body?: unknown, auth?: boolean, retries?: number, timeoutMs?: number, onRetry?: (attempt: number, maxAttempts: number) => void }} [options]
+ * @param {{ method?: string, body?: unknown, auth?: boolean, retries?: number, timeoutMs?: number, noDedup?: boolean, onRetry?: (attempt: number, maxAttempts: number) => void }} [options]
  */
 export async function apiRequest(url, options = {}) {
-  const maxRetries = options.retries ?? (options.method === 'POST' || isGasBackend() ? 4 : 2);
-  const totalAttempts = maxRetries + 1;
-
-  for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
-    try {
-      return await singleFetchAttempt(url, options);
-    } catch (err) {
-      if (attempt >= totalAttempts || !isRetryableError(err)) {
-        throw err;
-      }
-      if (options.onRetry) {
-        options.onRetry(attempt + 1, totalAttempts);
-      }
-      const baseMs = Math.min(4000, 650 * Math.pow(1.8, attempt - 1));
-      const jitterMs = Math.floor(Math.random() * 650);
-      await sleep(baseMs + jitterMs);
-    }
+  const method = (options.method || 'GET').toUpperCase();
+  const dedupKey = method === 'GET' && !options.noDedup ? `${options.auth ? getTeacherToken() : 'pub'}::${url}` : '';
+  if (dedupKey && inFlightGetRequests.has(dedupKey)) {
+    return inFlightGetRequests.get(dedupKey);
   }
+
+  const run = async () => {
+    const maxRetries = options.retries ?? (method === 'POST' || isGasBackend() ? 4 : 2);
+    const totalAttempts = maxRetries + 1;
+
+    for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+      try {
+        return await singleFetchAttempt(url, options);
+      } catch (err) {
+        if (attempt >= totalAttempts || !isRetryableError(err)) {
+          throw err;
+        }
+        if (options.onRetry) {
+          options.onRetry(attempt + 1, totalAttempts);
+        }
+        const baseMs = Math.min(4000, 650 * Math.pow(1.8, attempt - 1));
+        const jitterMs = Math.floor(Math.random() * 650);
+        await sleep(baseMs + jitterMs);
+      }
+    }
+  };
+
+  const promise = run();
+  if (dedupKey) {
+    inFlightGetRequests.set(dedupKey, promise);
+    promise.finally(() => {
+      if (inFlightGetRequests.get(dedupKey) === promise) {
+        inFlightGetRequests.delete(dedupKey);
+      }
+    });
+  }
+  return promise;
 }
 
 function triggerBrowserDownload(blob, filename) {

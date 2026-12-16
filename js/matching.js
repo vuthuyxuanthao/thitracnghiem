@@ -1,6 +1,6 @@
-import { escapeHtml, statusChipHtml } from './utils.js';
+import { escapeHtml, statusChipHtml, renderInlineImageHtml } from './utils.js?v=20261216d';
 
-const PAIR_COLORS = ['#5e35b1', '#00838f', '#d93025', '#0f9d58', '#e65100', '#1a73e8', '#8e24aa', '#3949ab'];
+const PAIR_COLORS = ['#0d9488', '#0284c7', '#d97706', '#0f9d58', '#e11d48', '#1a73e8', '#7c3aed', '#00838f'];
 
 /**
  * Convert index to uppercase letter (0 -> A, 1 -> B, ...).
@@ -49,7 +49,7 @@ export function mountMatchingBoard(host, question, initialPairs, onChange) {
           `<option value="">-- Chọn --</option>`,
           ...config.rightItems.map(
             (r, rIdx) =>
-              `<option value="${escapeHtml(r.id)}" ${val === r.id ? 'selected' : ''}>${rightLetter(rIdx)}. ${escapeHtml(r.text)}</option>`
+              `<option value="${escapeHtml(r.id)}" ${val === r.id ? 'selected' : ''}>${rightLetter(rIdx)}. ${escapeHtml(r.text || (r.imageUrl ? '[Hình ảnh]' : ''))}</option>`
           ),
           ...(config.allowUnmatched
             ? [
@@ -64,7 +64,10 @@ export function mountMatchingBoard(host, question, initialPairs, onChange) {
                style="${isPaired ? `border-color:${color};` : ''}">
             <div class="match-card-top">
               <span class="match-num-badge" style="${isPaired || isActive ? `background:${color};color:#fff;` : ''}">${idx + 1}</span>
-              <span class="match-text">${escapeHtml(l.text)}</span>
+              <div class="option-content">
+                ${l.text ? `<span class="match-text">${escapeHtml(l.text)}</span>` : ''}
+                ${renderInlineImageHtml(l.imageUrl, `Hình cột A ${idx + 1}`, 'ans-image-sm')}
+              </div>
             </div>
             <div class="match-controls">
               <select class="match-select" data-select-left="${escapeHtml(l.id)}" aria-label="Chọn đáp án cho mục ${idx + 1}">
@@ -98,7 +101,10 @@ export function mountMatchingBoard(host, question, initialPairs, onChange) {
             <span class="match-connector-dot" style="${connected.length > 0 ? `border-color:${connected[0].color};background:${connected[0].color};` : ''}"></span>
             <div class="match-card-top">
               <span class="match-num-badge">${letter}</span>
-              <span class="match-text">${escapeHtml(r.text)}</span>
+              <div class="option-content">
+                ${r.text ? `<span class="match-text">${escapeHtml(r.text)}</span>` : ''}
+                ${renderInlineImageHtml(r.imageUrl, `Hình cột B ${letter}`, 'ans-image-sm')}
+              </div>
             </div>
             ${tagsHtml ? `<div class="match-used-tags">${tagsHtml}</div>` : ''}
           </div>
@@ -229,7 +235,10 @@ export function renderMatchingReviewHtml(item) {
   const cfg = item.config;
   const studentPairs = item.studentAnswer?.pairs || {};
   const rightLabelMap = new Map(
-    cfg.rightItems.map((r, idx) => [r.id, `${rightLetter(idx)}. ${r.text}`])
+    cfg.rightItems.map((r, idx) => [
+      r.id,
+      `<div><strong>${rightLetter(idx)}.</strong> ${escapeHtml(r.text)}${renderInlineImageHtml(r.imageUrl, `Hình cột B ${rightLetter(idx)}`, 'ans-image-sm')}</div>`,
+    ])
   );
 
   const rowsHtml = cfg.leftItems
@@ -243,20 +252,20 @@ export function renderMatchingReviewHtml(item) {
         if (studentRaw === '__NONE__' || studentRaw === null || studentRaw === undefined) {
           studentDisplay = '<em>Không ghép</em>';
         } else {
-          studentDisplay = escapeHtml(rightLabelMap.get(studentRaw) || studentRaw);
+          studentDisplay = rightLabelMap.get(studentRaw) || escapeHtml(studentRaw);
         }
       }
 
       const expectedDisplay =
         expected === null
           ? '<em>Không ghép</em>'
-          : escapeHtml(rightLabelMap.get(expected) || expected);
+          : rightLabelMap.get(expected) || escapeHtml(expected);
 
       const isPairOk = item.status !== 'unanswered' && effectiveStudent === expected;
 
       return `
         <tr>
-          <td><strong>${idx + 1}.</strong> ${escapeHtml(l.text)}</td>
+          <td><strong>${idx + 1}.</strong> ${escapeHtml(l.text)}${renderInlineImageHtml(l.imageUrl, `Hình cột A ${idx + 1}`, 'ans-image-sm')}</td>
           <td>${studentDisplay}</td>
           <td>${expectedDisplay}</td>
           <td>${

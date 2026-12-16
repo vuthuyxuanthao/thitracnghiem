@@ -123,7 +123,7 @@ export function openModal({ title, bodyHtml, footerHtml = '', small = false, onM
     <div class="modal-dialog ${small ? 'modal-sm' : ''}" role="dialog" aria-modal="true">
       <div class="modal-header">
         <h3>${escapeHtml(title)}</h3>
-        <button type="button" class="btn btn-secondary btn-sm" data-modal-close>Đóng</button>
+        <button type="button" class="btn btn-exit btn-sm" data-modal-close>Đóng</button>
       </div>
       <div class="modal-body">${bodyHtml}</div>
       ${footerHtml ? `<div class="modal-footer">${footerHtml}</div>` : ''}
@@ -173,7 +173,7 @@ export function confirmDialog(title, message, confirmText = 'Xác nhận', dange
       small: true,
       bodyHtml: `<p style="margin:0;white-space:pre-wrap;">${escapeHtml(message)}</p>`,
       footerHtml: `
-        <button type="button" class="btn btn-secondary" data-confirm-cancel>Hủy</button>
+        <button type="button" class="btn btn-exit" data-confirm-cancel>Hủy</button>
         <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-confirm-ok>${escapeHtml(confirmText)}</button>
       `,
       onMount(dialog) {
@@ -185,26 +185,97 @@ export function confirmDialog(title, message, confirmText = 'Xác nhận', dange
   });
 }
 
+export const DEFAULT_THEME_COLOR = '#0d9488';
+
 /**
- * Apply theme color CSS variables dynamically for Google Forms styling.
+ * Normalize theme color, remapping legacy purple default (#5e35b1) to Mint Green (#0d9488).
+ * @param {string} [color]
+ * @returns {string}
+ */
+export function resolveThemeColor(color) {
+  const raw = String(color || '').trim().toLowerCase();
+  if (!raw || raw === '#5e35b1') {
+    return DEFAULT_THEME_COLOR;
+  }
+  return raw;
+}
+
+/**
+ * Apply theme color CSS variables dynamically for Mint Green / Google Forms styling.
  * @param {string} color
  */
 export function applyThemeColor(color) {
   const root = document.documentElement;
-  const safe = color || '#5e35b1';
+  const safe = resolveThemeColor(color);
   root.style.setProperty('--theme-color', safe);
 
-  const softMap = {
-    '#5e35b1': ['#ede7f6', '#f0ebf8'],
-    '#1a73e8': ['#e8f0fe', '#edf3fc'],
-    '#0f9d58': ['#e6f4ea', '#eaf5ee'],
-    '#d93025': ['#fce8e6', '#fdf0ef'],
-    '#e65100': ['#fff3e0', '#fcf3ea'],
-    '#00838f': ['#e0f7fa', '#eaf6f8'],
+  const paletteMap = {
+    '#0d9488': ['#0f766e', '#d5f5ec', '#f0fbf8', 'rgba(13, 148, 136, 0.18)', '#e7f7f2'],
+    '#10b981': ['#059669', '#d1fae5', '#ecfdf5', 'rgba(16, 185, 129, 0.18)', '#e8f8f1'],
+    '#0284c7': ['#0369a1', '#e0f2fe', '#f0f9ff', 'rgba(2, 132, 199, 0.18)', '#eaf4fb'],
+    '#d97706': ['#b45309', '#fef3c7', '#fffbeb', 'rgba(217, 119, 6, 0.18)', '#fbf4e8'],
+    '#e11d48': ['#be123c', '#ffe4e6', '#fff1f2', 'rgba(225, 29, 72, 0.18)', '#fbecef'],
+    '#6366f1': ['#4f46e5', '#e0e7ff', '#eef2ff', 'rgba(99, 102, 241, 0.18)', '#eef0fb'],
+    '#1a73e8': ['#1557b0', '#e8f0fe', '#f3f7fe', 'rgba(26, 115, 232, 0.18)', '#edf3fc'],
+    '#0f9d58': ['#0b8043', '#e6f4ea', '#f1f9f4', 'rgba(15, 157, 88, 0.18)', '#eaf5ee'],
+    '#d93025': ['#b31412', '#fce8e6', '#fef3f2', 'rgba(217, 48, 37, 0.18)', '#fdf0ef'],
+    '#e65100': ['#bf360c', '#fff3e0', '#fff9f0', 'rgba(230, 81, 0, 0.18)', '#fcf3ea'],
+    '#00838f': ['#006064', '#e0f7fa', '#f0fbfc', 'rgba(0, 131, 143, 0.18)', '#eaf6f8'],
   };
-  const [soft, bg] = softMap[safe] || ['#ede7f6', '#f0ebf8'];
+  const [dark, soft, tint, ring, bg] =
+    paletteMap[safe] || paletteMap[DEFAULT_THEME_COLOR];
+  root.style.setProperty('--theme-dark', dark);
   root.style.setProperty('--theme-soft', soft);
+  root.style.setProperty('--theme-tint', tint);
+  root.style.setProperty('--theme-ring', ring);
   root.style.setProperty('--bg-page', bg);
+}
+
+/**
+ * Disable one or more action buttons while an async operation executes, preventing double-clicks.
+ * @template T
+ * @param {HTMLElement | Array<HTMLElement | null> | null} btnOrButtons
+ * @param {() => Promise<T>} asyncFn
+ * @param {string} [busyText]
+ * @returns {Promise<T | undefined>}
+ */
+export async function withBusyButton(btnOrButtons, asyncFn, busyText = '') {
+  const list = (Array.isArray(btnOrButtons) ? btnOrButtons : [btnOrButtons]).filter(
+    (el) => el && typeof el === 'object'
+  );
+  if (list.some((el) => el.dataset?.busy === '1' || el.disabled)) {
+    return undefined;
+  }
+
+  const snapshots = list.map((el) => ({
+    el,
+    html: el.innerHTML,
+    disabled: Boolean(el.disabled),
+  }));
+
+  for (const { el } of snapshots) {
+    el.disabled = true;
+    if (el.dataset) el.dataset.busy = '1';
+    el.setAttribute('aria-busy', 'true');
+    el.classList.add('is-busy');
+    if (busyText) {
+      el.textContent = busyText;
+    }
+  }
+
+  try {
+    return await asyncFn();
+  } finally {
+    for (const { el, html, disabled } of snapshots) {
+      if (busyText) {
+        el.innerHTML = html;
+      }
+      el.classList.remove('is-busy');
+      el.removeAttribute('aria-busy');
+      if (el.dataset) delete el.dataset.busy;
+      el.disabled = disabled;
+    }
+  }
 }
 
 /**
@@ -302,12 +373,21 @@ export function renderQuestionImageHtml(imageUrl) {
   return `<div class="q-image-box"><img src="${escapeHtml(clean)}" alt="Hình minh họa" class="q-image" loading="lazy" /></div>`;
 }
 
+export function renderInlineImageHtml(imageUrl, alt = 'Hình đáp án', imgClass = 'ans-image') {
+  const clean = String(imageUrl || '').trim();
+  if (!isSafeImageUrl(clean)) return '';
+  return `<div class="ans-image-box"><img src="${escapeHtml(clean)}" alt="${escapeHtml(alt)}" class="${escapeHtml(imgClass)}" loading="lazy" /></div>`;
+}
+
 /**
  * Resize and compress a local image file on <canvas> so it fits quickly in API & Google Sheets.
  * @param {File} file
+ * @param {{ maxDim?: number, quality?: number }} [opts]
  * @returns {Promise<string>}
  */
-export async function compressImageFileToDataUrl(file) {
+export async function compressImageFileToDataUrl(file, opts = {}) {
+  const maxDimTarget = Number(opts.maxDim) || 640;
+  const qualityTarget = Number(opts.quality) || 0.78;
   if (!file || !String(file.type || '').startsWith('image/')) {
     throw new Error('Vui lòng chọn tệp hình ảnh (PNG, JPG, WebP, GIF).');
   }
@@ -345,9 +425,9 @@ export async function compressImageFileToDataUrl(file) {
       return canvas.toDataURL('image/jpeg', quality);
     };
 
-    let dataUrl = encodeAt(640, 0.78);
-    if (dataUrl.length > 42000) dataUrl = encodeAt(520, 0.65);
-    if (dataUrl.length > 42000) dataUrl = encodeAt(400, 0.55);
+    let dataUrl = encodeAt(maxDimTarget, qualityTarget);
+    if (dataUrl.length > 42000) dataUrl = encodeAt(Math.min(maxDimTarget, 520), 0.65);
+    if (dataUrl.length > 42000) dataUrl = encodeAt(Math.min(maxDimTarget, 400), 0.55);
     if (dataUrl.length > 47000) {
       throw new Error('Ảnh quá lớn sau khi nén. Vui lòng chọn ảnh khác hoặc dán link ảnh.');
     }
@@ -355,4 +435,89 @@ export async function compressImageFileToDataUrl(file) {
   } finally {
     URL.revokeObjectURL(bitmapUrl);
   }
+}
+
+/**
+ * Distribute a teacher-specified target total score across all questions in an exam,
+ * guaranteeing exact 2-decimal sum equality and positive points (<= 100 per question).
+ * @param {Array<{ points?: number }>} questions
+ * @param {number} targetTotal
+ * @param {'equal' | 'scale'} [mode]
+ * @returns {number}
+ */
+export function distributeExamTotalPoints(questions, targetTotal, mode = 'equal') {
+  const n = Array.isArray(questions) ? questions.length : 0;
+  if (n === 0) {
+    throw new Error('Đề thi chưa có câu hỏi nào.');
+  }
+
+  const cleanTarget = Math.round(Number(targetTotal) * 100) / 100;
+  if (!Number.isFinite(cleanTarget) || cleanTarget <= 0) {
+    throw new Error('Tổng số điểm phải lớn hơn 0.');
+  }
+
+  const targetCents = Math.round(cleanTarget * 100);
+  if (targetCents < n) {
+    throw new Error(`Với ${n} câu hỏi, tổng điểm tối thiểu là ${(n * 0.01).toFixed(2)} điểm.`);
+  }
+  if (cleanTarget > n * 100) {
+    throw new Error(`Mỗi câu tối đa 100 điểm (tối đa ${n * 100} điểm cho ${n} câu).`);
+  }
+
+  if (mode === 'scale') {
+    const weights = questions.map((q) => (Number(q.points) > 0 ? Number(q.points) : 1));
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || n;
+    const rawExact = weights.map((w) => (targetCents * w) / totalWeight);
+    const alloc = rawExact.map((v) => Math.max(1, Math.min(10000, Math.floor(v))));
+    let diff = targetCents - alloc.reduce((a, b) => a + b, 0);
+
+    if (diff > 0) {
+      const order = rawExact
+        .map((v, idx) => ({ idx, frac: v - Math.floor(v) }))
+        .sort((a, b) => b.frac - a.frac);
+      let k = 0;
+      let guard = 0;
+      while (diff > 0 && guard < targetCents + n * 2) {
+        const idx = order[k % n].idx;
+        if (alloc[idx] < 10000) {
+          alloc[idx] += 1;
+          diff -= 1;
+        }
+        k += 1;
+        guard += 1;
+      }
+    } else if (diff < 0) {
+      const order = rawExact
+        .map((v, idx) => ({ idx, frac: v - Math.floor(v) }))
+        .sort((a, b) => a.frac - b.frac);
+      let k = 0;
+      let guard = 0;
+      while (diff < 0 && guard < targetCents + n * 2) {
+        const idx = order[k % n].idx;
+        if (alloc[idx] > 1) {
+          alloc[idx] -= 1;
+          diff += 1;
+        }
+        k += 1;
+        guard += 1;
+      }
+    }
+
+    if (diff !== 0) {
+      throw new Error('Không thể quy đổi theo tỉ lệ này mà vẫn giữ giới hạn <= 100 điểm/câu.');
+    }
+
+    questions.forEach((q, idx) => {
+      q.points = alloc[idx] / 100;
+    });
+    return cleanTarget;
+  }
+
+  // Default: 'equal' distribution
+  const baseCents = Math.floor(targetCents / n);
+  const rem = targetCents - baseCents * n;
+  questions.forEach((q, idx) => {
+    q.points = (baseCents + (idx < rem ? 1 : 0)) / 100;
+  });
+  return cleanTarget;
 }
