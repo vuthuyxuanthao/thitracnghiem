@@ -122,6 +122,9 @@ function mapRestToGasAction(url, method) {
       },
     };
   }
+  if (p === '/api/teacher/submissions/bulk-delete' && method === 'POST') {
+    return { action: 'teacherBulkDeleteSubmissions', params: {} };
+  }
   if ((m = p.match(/^\/api\/teacher\/submissions\/([^/]+)\/export$/)) && method === 'GET') {
     return {
       action: 'teacherExportSubmission',
@@ -243,7 +246,7 @@ async function singleFetchAttempt(url, options) {
  * @param {{ method?: string, body?: unknown, auth?: boolean, retries?: number, timeoutMs?: number, onRetry?: (attempt: number, maxAttempts: number) => void }} [options]
  */
 export async function apiRequest(url, options = {}) {
-  const maxRetries = options.retries ?? (options.method === 'POST' ? 4 : 2);
+  const maxRetries = options.retries ?? (options.method === 'POST' || isGasBackend() ? 4 : 2);
   const totalAttempts = maxRetries + 1;
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
@@ -282,9 +285,21 @@ function triggerBrowserDownload(blob, filename) {
 export async function downloadTeacherFile(url, fallbackName) {
   if (isGasBackend()) {
     const fileObj = await apiRequest(url, { auth: true });
-    const blob = new Blob([fileObj.content], {
-      type: fileObj.mimeType || 'text/plain;charset=utf-8',
-    });
+    let blob;
+    if (fileObj.isBase64) {
+      const bin = atob(fileObj.content);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      blob = new Blob([bytes], {
+        type: fileObj.mimeType || 'application/octet-stream',
+      });
+    } else {
+      blob = new Blob([fileObj.content], {
+        type: fileObj.mimeType || 'text/plain;charset=utf-8',
+      });
+    }
     triggerBrowserDownload(blob, fileObj.filename || fallbackName);
     return;
   }

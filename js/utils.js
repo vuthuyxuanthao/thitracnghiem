@@ -287,3 +287,72 @@ export async function copyText(text) {
     showToast('Không thể tự động sao chép, vui lòng bôi đen để copy.', 'info');
   }
 }
+
+export function isSafeImageUrl(url) {
+  const s = String(url || '').trim();
+  return (
+    /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(s) ||
+    /^(https?:\/\/|\/)/i.test(s)
+  );
+}
+
+export function renderQuestionImageHtml(imageUrl) {
+  const clean = String(imageUrl || '').trim();
+  if (!isSafeImageUrl(clean)) return '';
+  return `<div class="q-image-box"><img src="${escapeHtml(clean)}" alt="Hình minh họa" class="q-image" loading="lazy" /></div>`;
+}
+
+/**
+ * Resize and compress a local image file on <canvas> so it fits quickly in API & Google Sheets.
+ * @param {File} file
+ * @returns {Promise<string>}
+ */
+export async function compressImageFileToDataUrl(file) {
+  if (!file || !String(file.type || '').startsWith('image/')) {
+    throw new Error('Vui lòng chọn tệp hình ảnh (PNG, JPG, WebP, GIF).');
+  }
+
+  // Keep tiny GIFs/PNGs verbatim if already under 30 KB
+  if (file.size <= 30 * 1024 && /^image\/(png|jpeg|gif|webp)$/i.test(file.type)) {
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Không đọc được tệp ảnh.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  const bitmapUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Tệp ảnh không hợp lệ.'));
+      el.src = bitmapUrl;
+    });
+
+    const encodeAt = (maxDim, quality) => {
+      const ratio = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+      const w = Math.max(1, Math.round((img.width || 1) * ratio));
+      const h = Math.max(1, Math.round((img.height || 1) * ratio));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', quality);
+    };
+
+    let dataUrl = encodeAt(640, 0.78);
+    if (dataUrl.length > 42000) dataUrl = encodeAt(520, 0.65);
+    if (dataUrl.length > 42000) dataUrl = encodeAt(400, 0.55);
+    if (dataUrl.length > 47000) {
+      throw new Error('Ảnh quá lớn sau khi nén. Vui lòng chọn ảnh khác hoặc dán link ảnh.');
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+}

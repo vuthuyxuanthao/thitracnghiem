@@ -16,6 +16,7 @@ import {
   savePendingSubmission,
   loadPendingSubmission,
   clearPendingSubmission,
+  renderQuestionImageHtml,
 } from './utils.js';
 
 const TRUE_TOKENS = new Set(['đ', 'd', 'đúng', 'đung', 'dúng', 'dung']);
@@ -46,6 +47,7 @@ export async function renderStudentHome(app) {
   app.innerHTML = `
     <div class="form-container">
       <div class="card hero-card">
+        <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
         <h1>Bài Thi Lý Thuyết</h1>
         <form id="join-exam-form" class="code-join-row">
           <input id="join-code-input" class="input" placeholder="Nhập mã đề thi..." maxlength="24" required />
@@ -76,6 +78,69 @@ export async function renderStudentHome(app) {
 }
 
 const EXAMS_LIST_CACHE_KEY = 'cache_public_exams_v1';
+const EXAM_PREFETCH_PREFIX = 'cache_public_exam_v1_';
+const EXAM_PREFETCH_TTL_MS = 45000;
+
+function readCachedExamPayload(codeOrId) {
+  try {
+    const key = String(codeOrId || '').trim().toUpperCase();
+    const raw = sessionStorage.getItem(`${EXAM_PREFETCH_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || Date.now() - Number(parsed.fetchedAt || 0) >= EXAM_PREFETCH_TTL_MS) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedExamPayload(payload) {
+  try {
+    if (!payload?.exam) return;
+    const record = JSON.stringify({ fetchedAt: Date.now(), payload });
+    const keys = new Set([
+      String(payload.exam.code || '').trim().toUpperCase(),
+      String(payload.exam.id || '').trim().toUpperCase(),
+    ]);
+    keys.forEach((k) => {
+      if (k) sessionStorage.setItem(`${EXAM_PREFETCH_PREFIX}${k}`, record);
+    });
+  } catch {
+    // Ignore storage quota overflow
+  }
+}
+
+function clearCachedExamPayload(exam) {
+  try {
+    sessionStorage.removeItem(EXAMS_LIST_CACHE_KEY);
+    if (!exam) return;
+    [exam.code, exam.id].forEach((k) => {
+      const clean = String(k || '').trim().toUpperCase();
+      if (clean) sessionStorage.removeItem(`${EXAM_PREFETCH_PREFIX}${clean}`);
+    });
+  } catch {}
+}
+
+function prefetchTopExam(exams) {
+  if (!Array.isArray(exams) || exams.length === 0) return;
+  const target = exams.find((e) => e.allowedClasses && e.allowedClasses.length > 0) || exams[0];
+  if (!target?.code || readCachedExamPayload(target.code)) return;
+  // Stagger slightly so 40 classroom devices don't prefetch on the exact same millisecond
+  const jitterMs = 60 + Math.floor(Math.random() * 280);
+  setTimeout(async () => {
+    const h = window.location.hash || '#/';
+    if (h && h !== '#' && h !== '#/') return;
+    if (readCachedExamPayload(target.code)) return;
+    try {
+      const payload = await apiRequest(`/api/exams/${encodeURIComponent(target.code)}`);
+      writeCachedExamPayload(payload);
+    } catch {
+      // Ignore silent background prefetch failure
+    }
+  }, jitterMs);
+}
 
 function renderExamsGridHtml(exams) {
   if (!exams || exams.length === 0) {
@@ -148,6 +213,7 @@ async function loadOpenExams() {
       // Ignore storage quota
     }
     listEl.innerHTML = renderExamsGridHtml(exams);
+    prefetchTopExam(exams);
   } catch (err) {
     if (!hadCache) {
       listEl.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
@@ -161,27 +227,39 @@ async function loadOpenExams() {
  * @param {string} codeOrId
  */
 export async function renderStudentExam(app, codeOrId) {
-  app.innerHTML = `<div class="form-container"><div class="card empty-state">Đang tải đề thi...</div></div>`;
+  const prefetched = readCachedExamPayload(codeOrId);
+  let payload = prefetched?.payload || null;
+  let examFetchedAt = prefetched?.fetchedAt || Date.now();
 
-  let payload;
-  try {
-    payload = await apiRequest(`/api/exams/${encodeURIComponent(codeOrId)}`);
-  } catch (err) {
-    applyThemeColor('#5e35b1');
-    app.innerHTML = `
-      <div class="form-container">
-        <div class="card empty-state">
-          <h2 style="margin-top:0;">Không thể mở bài thi</h2>
-          <p>${escapeHtml(err.message)}</p>
-          <a href="#/" class="btn btn-primary">Quay lại trang chủ</a>
+  if (!payload) {
+    app.innerHTML = `<div class="form-container"><div class="card empty-state" id="exam-loading-msg">Đang tải đề thi và danh sách lớp...</div></div>`;
+    try {
+      payload = await apiRequest(`/api/exams/${encodeURIComponent(codeOrId)}`, {
+        onRetry(nextAttempt, total) {
+          const msgEl = document.getElementById('exam-loading-msg');
+          if (msgEl) {
+            msgEl.textContent = `Lớp đang có nhiều bạn truy cập cùng lúc, đang kết nối (${nextAttempt}/${total})...`;
+          }
+        },
+      });
+      examFetchedAt = Date.now();
+      writeCachedExamPayload(payload);
+    } catch (err) {
+      applyThemeColor('#5e35b1');
+      app.innerHTML = `
+        <div class="form-container">
+          <div class="card empty-state">
+            <h2 style="margin-top:0;">Không thể mở bài thi</h2>
+            <p>${escapeHtml(err.message)}</p>
+            <a href="#/" class="btn btn-primary">Quay lại trang chủ</a>
+          </div>
         </div>
-      </div>
-    `;
-    return;
+      `;
+      return;
+    }
   }
 
   const { exam, allowedClasses } = payload;
-  const examFetchedAt = Date.now();
   let questions = payload.questions;
   applyThemeColor(exam.themeColor);
 
@@ -274,7 +352,7 @@ export async function renderStudentExam(app, codeOrId) {
             </div>
             <h1 class="exam-title">${escapeHtml(exam.title)}</h1>
             <div class="review-box" style="background:var(--warning-bg);border-color:#f9ab00;color:#7a4400;">
-              <strong>Chưa mở lớp vào thi:</strong> Hiện tại giáo viên chưa mở lớp nào được phép vào làm bài thi này. Em hãy đợi thầy/cô mở lớp rồi bấm "Tải lại".
+              <strong>Chưa mở lớp vào thi.</strong> Vui lòng đợi giáo viên mở lớp rồi bấm "Tải lại".
             </div>
             <div style="margin-top:16px;display:flex;gap:10px;">
               <a href="#/" class="btn btn-secondary">Quay lại</a>
@@ -353,6 +431,7 @@ export async function renderStudentExam(app, codeOrId) {
     app.innerHTML = `
       <div class="form-container">
         <div class="card form-header-card">
+          <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
           <div class="meta-chips" style="margin-bottom:10px;">
             <span class="chip primary">Mã đề: ${escapeHtml(exam.code)}</span>
             ${exam.subject ? `<span class="chip">${escapeHtml(exam.subject)}</span>` : ''}
@@ -426,8 +505,9 @@ export async function renderStudentExam(app, codeOrId) {
 
     document.getElementById('start-exam-btn').addEventListener('click', async () => {
       if (!state.studentId) return;
-      // Skip redundant network round-trip if exam roster & shuffled layout were just fetched < 20s ago
-      if (Date.now() - examFetchedAt >= 20000) {
+      // Skip redundant GET re-check within 2 minutes to prevent a 40-device spike on start;
+      // server submitExam always enforces the authoritative 409 no-retake lock anyway.
+      if (Date.now() - examFetchedAt >= 120000) {
         const startBtn = document.getElementById('start-exam-btn');
         if (startBtn) startBtn.disabled = true;
         try {
@@ -507,6 +587,7 @@ export async function renderStudentExam(app, codeOrId) {
                 <span class="q-points">${q.points} điểm</span>
               </div>
             </div>
+            ${renderQuestionImageHtml(q.imageUrl || q.config?.imageUrl)}
             ${bodyHtml}
           </section>
         `;
@@ -522,14 +603,11 @@ export async function renderStudentExam(app, codeOrId) {
               <div class="progress-bar-fill" id="progress-fill" style="width:0%"></div>
             </div>
           </div>
-          ${
-            exam.durationMinutes > 0
-              ? `<div class="timer-pill" id="exam-timer">00:00</div>`
-              : `<span class="chip">Không giới hạn thời gian</span>`
-          }
+          ${exam.durationMinutes > 0 ? `<div class="timer-pill" id="exam-timer">00:00</div>` : ''}
         </div>
 
         <div class="card form-header-card">
+          <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
           <div class="meta-chips" style="margin-bottom:10px;">
             <span class="chip primary">Mã đề: ${escapeHtml(exam.code)}</span>
             ${exam.subject ? `<span class="chip">${escapeHtml(exam.subject)}</span>` : ''}
@@ -716,6 +794,7 @@ export async function renderStudentExam(app, codeOrId) {
 
       clearPendingSubmission(exam.id);
       clearExamDraft(exam.id);
+      clearCachedExamPayload(exam);
       if (timerInterval) clearInterval(timerInterval);
       while (cleanups.length) {
         cleanups.pop()();
@@ -863,6 +942,7 @@ export async function renderStudentResult(app, submissionId) {
     app.innerHTML = `
       <div class="form-container">
         <div class="card form-header-card">
+          <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
           <h1 class="exam-title">Đã ghi nhận bài làm!</h1>
           <p style="margin:6px 0 14px;">
             Cảm ơn em <strong>${escapeHtml(result.studentName)}</strong>
@@ -884,6 +964,7 @@ export async function renderStudentResult(app, submissionId) {
   app.innerHTML = `
     <div class="form-container">
       <div class="card form-header-card">
+        <div class="school-header-title">Trường Tiểu học Hùng Vương</div>
         <div class="meta-chips" style="margin-bottom:8px;">
           <span class="chip primary">Mã đề: ${escapeHtml(result.examCode)}</span>
           <span class="chip success">Đã lưu toàn bộ bài làm</span>
@@ -974,8 +1055,8 @@ export function renderReviewItemsHtml(items) {
         const parsed = item.studentAnswer?.parsed;
         const correct = item.config.correctAnswer;
         const correctDisplay = correct
-          ? `${item.config.trueLabel || 'Đúng'} (Đ / đ / D / Đúng...)`
-          : `${item.config.falseLabel || 'Sai'} (S / s / Sai...)`;
+          ? `${item.config.trueLabel || 'Đúng'} (Đ)`
+          : `${item.config.falseLabel || 'Sai'} (S)`;
 
         detailHtml = `
           <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;">
@@ -992,9 +1073,9 @@ export function renderReviewItemsHtml(items) {
               }</span>
               ${
                 rawText && parsed === true
-                  ? '<span class="chip info">Hiểu là: Đúng</span>'
+                  ? '<span class="chip info">Đúng</span>'
                   : rawText && parsed === false
-                  ? '<span class="chip info">Hiểu là: Sai</span>'
+                  ? '<span class="chip info">Sai</span>'
                   : rawText
                   ? '<span class="chip danger">Không hợp lệ</span>'
                   : ''
@@ -1023,6 +1104,7 @@ export function renderReviewItemsHtml(items) {
               <span class="q-points">${item.earnedPoints} / ${item.points} điểm</span>
             </div>
           </div>
+          ${renderQuestionImageHtml(item.config?.imageUrl || item.imageUrl)}
           ${detailHtml}
           ${explanationHtml}
         </section>
