@@ -1,5 +1,5 @@
-import { apiRequest } from './api.js?v=20261217a';
-import { mountMatchingBoard, renderMatchingReviewHtml } from './matching.js?v=20261217a';
+import { apiRequest } from './api.js?v=20261217b';
+import { mountMatchingBoard, renderMatchingReviewHtml } from './matching.js?v=20261217b';
 import {
   escapeHtml,
   formatDateTime,
@@ -21,7 +21,7 @@ import {
   clearPendingSubmission,
   renderQuestionImageHtml,
   renderInlineImageHtml,
-} from './utils.js?v=20261217a';
+} from './utils.js?v=20261217b';
 
 const TRUE_TOKENS = new Set(['đ', 'd', 'đúng', 'đung', 'dúng', 'dung']);
 const FALSE_TOKENS = new Set(['s', 'sai']);

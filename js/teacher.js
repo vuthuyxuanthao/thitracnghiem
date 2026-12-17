@@ -1,6 +1,6 @@
-import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js?v=20261217a';
-import { renderReviewItemsHtml } from './student.js?v=20261217a';
-import { parseDocxExamBuffer, buildSampleDocxBytes } from './docx_import.js?v=20261217a';
+import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js?v=20261217b';
+import { renderReviewItemsHtml } from './student.js?v=20261217b';
+import { parseDocxExamBuffer, buildSampleDocxBytes } from './docx_import.js?v=20261217b';
 import {
   escapeHtml,
   formatDateTime,
@@ -18,7 +18,7 @@ import {
   compressImageFileToDataUrl,
   isSafeImageUrl,
   distributeExamTotalPoints,
-} from './utils.js?v=20261217a';
+} from './utils.js?v=20261217b';
 
 const THEME_COLOR_OPTIONS = [
   { color: '#0d9488', label: 'Xanh Mint' },
@@ -1315,8 +1315,56 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
   }
 
   async function loadAndRenderClassesTab(container, { force = false } = {}) {
+    const syncClassSelectDropdown = () => {
+      const sel = container.querySelector('#class-filter-select');
+      const jumpBtn = container.querySelector('#classes-jump-subs-btn');
+      if (!sel) return;
+      const classes = state.classes || [];
+      if (state.classFilterId && !classes.some((c) => c.id === state.classFilterId)) {
+        state.classFilterId = '';
+      }
+
+      const cachedSubs = getCachedSubsEntry('')?.data?.submissions || [];
+      const subCountByClass = new Map();
+      for (const s of cachedSubs) {
+        const cname = String(s.studentClass || '').trim();
+        if (cname) subCountByClass.set(cname, (subCountByClass.get(cname) || 0) + 1);
+      }
+
+      sel.innerHTML = `
+        <option value="">-- Tất cả các lớp (${classes.length} lớp) --</option>
+        ${classes
+          .map((c) => {
+            const subCount = subCountByClass.get(c.name) || 0;
+            const subLabel =
+              subCount > 0
+                ? ` • Đã nộp ${subCount} bài`
+                : c.isOpenForExam
+                ? ' • Đang mở thi'
+                : '';
+            return `<option value="${escapeHtml(c.id)}" ${
+              state.classFilterId === c.id ? 'selected' : ''
+            }>Lớp ${escapeHtml(c.name)} (Khối ${c.grade} • ${c.studentCount} HS${subLabel})</option>`;
+          })
+          .join('')}
+      `;
+
+      if (jumpBtn) {
+        const selectedCls = classes.find((c) => c.id === state.classFilterId);
+        if (selectedCls) {
+          jumpBtn.disabled = false;
+          jumpBtn.textContent = `Xem điểm Lớp ${selectedCls.name} →`;
+        } else {
+          jumpBtn.disabled = false;
+          jumpBtn.textContent = 'Xem điểm tất cả lớp →';
+        }
+      }
+    };
+
     const renderClassesDynamic = (listHost) => {
+      if (!listHost) return;
       updateNavClassBadges();
+      syncClassSelectDropdown();
       const classes = state.classes;
       const qLower = state.classSearchText.trim().toLowerCase();
 
@@ -1325,8 +1373,11 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         return;
       }
 
-      if (state.classFilterId && !classes.some((c) => c.id === state.classFilterId)) {
-        state.classFilterId = '';
+      const cachedSubs = getCachedSubsEntry('')?.data?.submissions || [];
+      const subCountByClass = new Map();
+      for (const s of cachedSubs) {
+        const cname = String(s.studentClass || '').trim();
+        if (cname) subCountByClass.set(cname, (subCountByClass.get(cname) || 0) + 1);
       }
 
       const classPillsHtml = `
@@ -1361,6 +1412,7 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
           continue;
         }
 
+        const clsSubCount = subCountByClass.get(cls.name) || 0;
         cards.push(`
           <div class="card" style="border-left:5px solid ${cls.isOpenForExam ? 'var(--theme-color)' : '#94a3b8'};">
             <div class="toolbar" style="margin-bottom:12px;">
@@ -1369,12 +1421,18 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
                 <span class="chip">Khối ${cls.grade}</span>
                 <span class="chip">${qLower ? `${matchedStudents.length}/${cls.studentCount}` : cls.studentCount} HS</span>
                 ${
+                  clsSubCount > 0
+                    ? `<span class="chip info">${clsSubCount} bài đã nộp</span>`
+                    : ''
+                }
+                ${
                   cls.isOpenForExam
                     ? '<span class="chip success">Đang mở</span>'
                     : '<span class="chip">Đang khóa</span>'
                 }
               </div>
               <div class="toolbar-group">
+                <button type="button" class="btn btn-soft btn-sm" data-view-class-subs="${escapeHtml(cls.name)}">Xem điểm Lớp ${escapeHtml(cls.name)}</button>
                 <button type="button" class="btn btn-primary btn-sm" data-add-students="${escapeHtml(cls.id)}" data-cls-name="${escapeHtml(cls.name)}">+ Thêm / Dán HS</button>
                 <button type="button" class="btn btn-soft btn-sm" data-quick-exclusive="${escapeHtml(cls.id)}">Chỉ mở lớp này</button>
                 <button type="button" class="btn btn-sm ${cls.isOpenForExam ? 'btn-exit' : 'btn-secondary'}" data-quick-toggle="${escapeHtml(cls.id)}">${cls.isOpenForExam ? 'Khóa' : 'Mở thêm'}</button>
@@ -1434,10 +1492,21 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
       bindQuickClassBarEvents(listHost, () => loadAndRenderClassesTab(container, { force: true }));
 
+      listHost.querySelectorAll('[data-view-class-subs]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.selectedExamId = '';
+          state.draftExamId = '';
+          state.selectedClass = btn.dataset.viewClassSubs;
+          state.draftClass = btn.dataset.viewClassSubs;
+          state.tab = 'submissions';
+          renderShell();
+        });
+      });
+
       listHost.querySelectorAll('[data-cls-pill]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.classFilterId = btn.dataset.clsPill;
-          renderClassesDynamic(null, listHost);
+          renderClassesDynamic(listHost);
         });
       });
 
@@ -1578,8 +1647,22 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
               <span>Danh sách Lớp &amp; Học sinh</span>
             </h2>
             <div class="toolbar-group">
-              <input id="class-stu-search" class="input" style="max-width:250px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
               <button type="button" class="btn btn-soft btn-sm" id="classes-goto-open-btn">Mở lớp vào thi →</button>
+            </div>
+          </div>
+          <div class="submissions-filter-panel">
+            <div class="submissions-filter-row">
+              <div class="submissions-filter-field" style="max-width:340px;">
+                <label for="class-filter-select">Chọn Lớp (hiện lớp cần theo dõi / xem điểm)</label>
+                <select id="class-filter-select" class="select"></select>
+              </div>
+              <div class="submissions-filter-field">
+                <label for="class-stu-search">Tìm nhanh học sinh, SBD, tên lớp</label>
+                <input id="class-stu-search" class="input" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
+              </div>
+              <div class="submissions-filter-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="classes-jump-subs-btn">Xem điểm Lớp →</button>
+              </div>
             </div>
           </div>
           <div class="teacher-section-body" id="classes-list-host"></div>
@@ -1588,6 +1671,31 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
       const listHost = container.querySelector('#classes-list-host');
       renderClassesDynamic(listHost);
+
+      if (!getCachedSubsEntry('')) {
+        fetchSubmissionsForExam('', false)
+          .then(() => {
+            if (state.tab === 'classes' && container.isConnected) {
+              renderClassesDynamic(listHost);
+            }
+          })
+          .catch(() => {});
+      }
+
+      container.querySelector('#class-filter-select')?.addEventListener('change', (e) => {
+        state.classFilterId = e.target.value;
+        renderClassesDynamic(listHost);
+      });
+
+      container.querySelector('#classes-jump-subs-btn')?.addEventListener('click', () => {
+        const selectedCls = (state.classes || []).find((c) => c.id === state.classFilterId);
+        state.selectedExamId = '';
+        state.draftExamId = '';
+        state.selectedClass = selectedCls ? selectedCls.name : '';
+        state.draftClass = selectedCls ? selectedCls.name : '';
+        state.tab = 'submissions';
+        renderShell();
+      });
 
       container.querySelector('#classes-goto-open-btn')?.addEventListener('click', () => {
         state.tab = 'open-classes';
