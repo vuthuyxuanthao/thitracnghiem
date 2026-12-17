@@ -64,6 +64,9 @@ function mapRestToGasAction(url, method) {
 
   if (p === '/api/teacher/classes' && method === 'GET') return { action: 'teacherListClasses', params: {} };
   if (p === '/api/teacher/classes' && method === 'POST') return { action: 'teacherCreateClass', params: {} };
+  if (p === '/api/teacher/classes/open-batch' && method === 'POST') {
+    return { action: 'teacherOpenClassesBatch', params: {} };
+  }
   if ((m = p.match(/^\/api\/teacher\/classes\/([^/]+)$/)) && method === 'PUT') {
     return { action: 'teacherUpdateClass', params: { id: decodeURIComponent(m[1]) } };
   }

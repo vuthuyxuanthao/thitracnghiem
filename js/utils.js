@@ -200,14 +200,48 @@ export function resolveThemeColor(color) {
   return raw;
 }
 
+function mixHexColors(hexA, hexB, weightB) {
+  const parse = (h) => {
+    const clean = String(h || '').replace('#', '');
+    if (!/^[0-9a-f]{6}$/i.test(clean)) return [13, 148, 136];
+    return [
+      Number.parseInt(clean.slice(0, 2), 16),
+      Number.parseInt(clean.slice(2, 4), 16),
+      Number.parseInt(clean.slice(4, 6), 16),
+    ];
+  };
+  const [r1, g1, b1] = parse(hexA);
+  const [r2, g2, b2] = parse(hexB);
+  const w = Math.max(0, Math.min(1, Number(weightB) || 0));
+  const mix = (a, b) => Math.round(a * (1 - w) + b * w);
+  const toHex = (n) => n.toString(16).padStart(2, '0');
+  return `#${toHex(mix(r1, r2))}${toHex(mix(g1, g2))}${toHex(mix(b1, b2))}`;
+}
+
+function buildDynamicPaletteTokens(hex) {
+  const clean = /^#[0-9a-f]{6}$/i.test(hex) ? hex.toLowerCase() : DEFAULT_THEME_COLOR;
+  const r = Number.parseInt(clean.slice(1, 3), 16);
+  const g = Number.parseInt(clean.slice(3, 5), 16);
+  const b = Number.parseInt(clean.slice(5, 7), 16);
+  return [
+    mixHexColors(clean, '#000000', 0.22),
+    mixHexColors(clean, '#ffffff', 0.84),
+    mixHexColors(clean, '#ffffff', 0.93),
+    `rgba(${r}, ${g}, ${b}, 0.18)`,
+    mixHexColors(clean, '#ffffff', 0.9),
+  ];
+}
+
 /**
  * Apply theme color CSS variables dynamically for Mint Green / Google Forms styling.
+ * Supports any 6-digit hex color with crisp explicit presets + programmatic derivation.
  * @param {string} color
  */
 export function applyThemeColor(color) {
   const root = document.documentElement;
   const safe = resolveThemeColor(color);
-  root.style.setProperty('--theme-color', safe);
+  const finalHex = /^#[0-9a-f]{6}$/i.test(safe) ? safe.toLowerCase() : DEFAULT_THEME_COLOR;
+  root.style.setProperty('--theme-color', finalHex);
 
   const paletteMap = {
     '#0d9488': ['#0f766e', '#d5f5ec', '#f0fbf8', 'rgba(13, 148, 136, 0.18)', '#e7f7f2'],
@@ -223,7 +257,7 @@ export function applyThemeColor(color) {
     '#00838f': ['#006064', '#e0f7fa', '#f0fbfc', 'rgba(0, 131, 143, 0.18)', '#eaf6f8'],
   };
   const [dark, soft, tint, ring, bg] =
-    paletteMap[safe] || paletteMap[DEFAULT_THEME_COLOR];
+    paletteMap[finalHex] || buildDynamicPaletteTokens(finalHex);
   root.style.setProperty('--theme-dark', dark);
   root.style.setProperty('--theme-soft', soft);
   root.style.setProperty('--theme-tint', tint);

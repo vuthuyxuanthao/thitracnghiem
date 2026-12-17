@@ -1,4 +1,4 @@
-import { escapeHtml, statusChipHtml, renderInlineImageHtml } from './utils.js?v=20261216d';
+import { escapeHtml, statusChipHtml, renderInlineImageHtml } from './utils.js?v=20261217a';
 
 const PAIR_COLORS = ['#0d9488', '#0284c7', '#d97706', '#0f9d58', '#e11d48', '#1a73e8', '#7c3aed', '#00838f'];
 

@@ -1,6 +1,6 @@
-import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js?v=20261216d';
-import { renderReviewItemsHtml } from './student.js?v=20261216d';
-import { parseDocxExamBuffer, buildSampleDocxBytes } from './docx_import.js?v=20261216d';
+import { apiRequest, getTeacherToken, setTeacherToken, downloadTeacherFile, isGasBackend } from './api.js?v=20261217a';
+import { renderReviewItemsHtml } from './student.js?v=20261217a';
+import { parseDocxExamBuffer, buildSampleDocxBytes } from './docx_import.js?v=20261217a';
 import {
   escapeHtml,
   formatDateTime,
@@ -18,9 +18,27 @@ import {
   compressImageFileToDataUrl,
   isSafeImageUrl,
   distributeExamTotalPoints,
-} from './utils.js?v=20261216d';
+} from './utils.js?v=20261217a';
 
-const THEME_COLORS = ['#0d9488', '#10b981', '#0284c7', '#d97706', '#e11d48', '#6366f1'];
+const THEME_COLOR_OPTIONS = [
+  { color: '#0d9488', label: 'Xanh Mint' },
+  { color: '#10b981', label: 'Xanh Ngọc bích' },
+  { color: '#16a34a', label: 'Xanh Lá tươi' },
+  { color: '#65a30d', label: 'Xanh Cốm' },
+  { color: '#0284c7', label: 'Xanh Dương trời' },
+  { color: '#2563eb', label: 'Xanh Coban' },
+  { color: '#4f46e5', label: 'Xanh Chàm' },
+  { color: '#7c3aed', label: 'Tím Hoa cà' },
+  { color: '#9333ea', label: 'Tím Violet' },
+  { color: '#c026d3', label: 'Hồng Tím' },
+  { color: '#db2777', label: 'Hồng Cánh sen' },
+  { color: '#e11d48', label: 'Đỏ Ruby' },
+  { color: '#ea580c', label: 'Cam Rực' },
+  { color: '#d97706', label: 'Vàng Hổ phách' },
+  { color: '#0891b2', label: 'Xanh Lơ Cyan' },
+  { color: '#475569', label: 'Xám Đá' },
+];
+const THEME_COLORS = THEME_COLOR_OPTIONS.map((item) => item.color);
 const TEACHER_CACHE_TTL_MS = 25000;
 const TEACHER_CACHE_PREFIX = 'exam_tc_v2_';
 const TEACHER_PERSIST_KEYS = new Set(['classes', 'exams', 'me_meta']);
@@ -258,18 +276,23 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
   const cachedAllSubs = readTeacherCache('subs_ALL');
 
   const state = {
-    tab: 'exams', // 'exams' | 'classes' | 'submissions' | 'settings'
+    tab: 'exams', // 'exams' | 'open-classes' | 'classes' | 'submissions' | 'settings'
     editingExam: null,
     exams: cachedExams?.data || [],
     examsFetchedAt: cachedExams?.fetchedAt || 0,
     classes: cachedClasses?.data || [],
     classesFetchedAt: cachedClasses?.fetchedAt || 0,
+    selectedOpenClassIds: [],
     classSearchText: '',
     classFilterId: '',
     selectedExamId: '',
     selectedClass: '',
     searchText: '',
     sortMode: 'class', // 'class' | 'name' | 'time'
+    draftExamId: '',
+    draftClass: '',
+    draftSearchText: '',
+    draftSortMode: 'class',
     showQuestionStats: false,
     submissionsByExam: cachedAllSubs ? { ALL: cachedAllSubs } : {},
     qStatsByScope: {},
@@ -408,6 +431,9 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
     applyThemeColor(DEFAULT_THEME_COLOR);
     const examCountBadge = state.exams.length > 0 ? `<span class="tab-badge">${state.exams.length} đề</span>` : '';
+    const openClassCount = state.classes.filter((c) => c.isOpenForExam).length;
+    const openClassBadge =
+      state.classes.length > 0 ? `<span class="tab-badge">${openClassCount} mở</span>` : '';
     const classCountBadge = state.classes.length > 0 ? `<span class="tab-badge">${state.classes.length} lớp</span>` : '';
 
     app.innerHTML = `
@@ -426,7 +452,8 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         </div>
 
         <nav class="teacher-tabs" role="tablist" aria-label="Menu chức năng Giáo viên">
-          <button type="button" class="tab-btn ${state.tab === 'exams' ? 'active' : ''}" data-tab="exams">Mở lớp &amp; Đề thi ${examCountBadge}</button>
+          <button type="button" class="tab-btn ${state.tab === 'exams' ? 'active' : ''}" data-tab="exams">Đề thi ${examCountBadge}</button>
+          <button type="button" class="tab-btn ${state.tab === 'open-classes' ? 'active' : ''}" data-tab="open-classes">Mở lớp vào thi ${openClassBadge}</button>
           <button type="button" class="tab-btn ${state.tab === 'classes' ? 'active' : ''}" data-tab="classes">Lớp &amp; Học sinh ${classCountBadge}</button>
           <button type="button" class="tab-btn ${state.tab === 'submissions' ? 'active' : ''}" data-tab="submissions">Điểm &amp; Thống kê</button>
           <button type="button" class="tab-btn ${state.tab === 'settings' ? 'active' : ''}" data-tab="settings">Cài đặt &amp; Chia sẻ</button>
@@ -473,6 +500,8 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
     const bodyEl = document.getElementById('teacher-tab-body');
     if (state.tab === 'exams') {
       await loadAndRenderExamsTab(bodyEl);
+    } else if (state.tab === 'open-classes') {
+      await loadAndRenderOpenClassesTab(bodyEl);
     } else if (state.tab === 'classes') {
       await loadAndRenderClassesTab(bodyEl);
     } else if (state.tab === 'submissions') {
@@ -482,87 +511,353 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
     }
   }
 
+  function updateNavClassBadges() {
+    const openBtn = app.querySelector('[data-tab="open-classes"]');
+    if (openBtn) {
+      const openCount = state.classes.filter((c) => c.isOpenForExam).length;
+      let badge = openBtn.querySelector('.tab-badge');
+      if (state.classes.length > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'tab-badge';
+          openBtn.appendChild(document.createTextNode(' '));
+          openBtn.appendChild(badge);
+        }
+        badge.textContent = `${openCount} mở`;
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+    const clsBtn = app.querySelector('[data-tab="classes"]');
+    if (clsBtn) {
+      let badge = clsBtn.querySelector('.tab-badge');
+      if (state.classes.length > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'tab-badge';
+          clsBtn.appendChild(document.createTextNode(' '));
+          clsBtn.appendChild(badge);
+        }
+        badge.textContent = `${state.classes.length} lớp`;
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+  }
+
   /**
-   * Quick bar allowing the teacher to open/close which class is currently taking the exam.
+   * Dedicated tab for opening 1 or multiple classes simultaneously.
    */
-  function renderActiveClassQuickBar(classes, { zoneLabel = 'Khu vực 1', toneClass = '' } = {}) {
-    if (!classes || classes.length === 0) {
-      return `
+  async function loadAndRenderOpenClassesTab(container, { force = false } = {}) {
+    const paintOpenClassesView = () => {
+      updateNavClassBadges();
+      const classes = state.classes || [];
+      const existingIdSet = new Set(classes.map((c) => String(c.id)));
+      state.selectedOpenClassIds = (state.selectedOpenClassIds || []).filter((id) =>
+        existingIdSet.has(String(id))
+      );
+
+      if (classes.length === 0) {
+        container.innerHTML = `
+          <section class="teacher-section teacher-section--amber">
+            <div class="teacher-section-head">
+              <h2 class="teacher-section-title">
+                <span class="section-zone-badge">Mở lớp</span>
+                <span>Mở lớp vào thi (Hỗ trợ mở nhiều lớp cùng lúc)</span>
+              </h2>
+              <button type="button" class="btn btn-primary btn-sm" id="goto-create-class-btn">+ Tạo Lớp &amp; HS</button>
+            </div>
+            <div class="teacher-section-body empty-state">
+              <p>Chưa có lớp học nào. Hãy tạo lớp và nhập danh sách học sinh trước khi mở lớp vào thi.</p>
+            </div>
+          </section>
+        `;
+        container.querySelector('#goto-create-class-btn')?.addEventListener('click', () => {
+          state.tab = 'classes';
+          renderShell();
+        });
+        return;
+      }
+
+      const selectedSet = new Set(state.selectedOpenClassIds.map(String));
+      const openClasses = classes.filter((c) => c.isOpenForExam);
+      const grades = Array.from(new Set(classes.map((c) => Number(c.grade)).filter(Boolean))).sort(
+        (a, b) => a - b
+      );
+
+      container.innerHTML = `
         <section class="teacher-section teacher-section--amber">
           <div class="teacher-section-head">
-            <h2 class="teacher-section-title">
-              <span class="section-zone-badge">${escapeHtml(zoneLabel)}</span>
-              <span>Mở lớp vào thi</span>
-            </h2>
-            ${
-              state.tab !== 'classes'
-                ? `<button type="button" class="btn btn-primary btn-sm" data-goto-classes>+ Quản lý Lớp &amp; HS</button>`
-                : ''
-            }
+            <div class="toolbar-group">
+              <h2 class="teacher-section-title">
+                <span class="section-zone-badge">Khu vực 1</span>
+                <span>Chọn nhiều lớp &amp; Mở thi đồng thời</span>
+              </h2>
+              ${
+                openClasses.length > 0
+                  ? `<span class="chip success">Đang mở (${openClasses.length}): ${openClasses.map((c) => escapeHtml(c.name)).join(', ')}</span>`
+                  : '<span class="chip warning">Chưa có lớp nào mở thi</span>'
+              }
+            </div>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="refresh-open-classes-btn">Làm mới</button>
+              <button type="button" class="btn btn-back btn-sm" id="open-classes-goto-classes-btn">Quản lý Lớp &amp; HS →</button>
+            </div>
           </div>
           <div class="teacher-section-body">
-            <strong>Chưa có lớp học nào.</strong> Thêm lớp và danh sách học sinh để bắt đầu tổ chức thi.
+            <div class="open-batch-toolbar">
+              <div class="toolbar-group">
+                <span class="export-bar-label">Chọn nhanh:</span>
+                <button type="button" class="btn btn-soft btn-sm" id="open-cls-select-all-btn">Chọn tất cả (${classes.length})</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="open-cls-clear-btn">Bỏ chọn</button>
+                ${grades
+                  .map((g) => {
+                    const gradeCount = classes.filter((c) => Number(c.grade) === g).length;
+                    return `<button type="button" class="filter-pill-btn" data-select-grade="${g}">+ Khối ${g} (${gradeCount})</button>`;
+                  })
+                  .join('')}
+              </div>
+              <div class="open-batch-actions">
+                <span class="chip primary" id="open-cls-selected-badge">Đã chọn: ${selectedSet.size} / ${classes.length} lớp</span>
+                <button type="button" class="btn btn-primary btn-sm" id="batch-open-only-btn">Mở các lớp đã chọn (Chỉ mở nhóm này)</button>
+                <button type="button" class="btn btn-soft btn-sm" id="batch-open-add-btn">Mở thêm các lớp đã chọn</button>
+                <button type="button" class="btn btn-exit btn-sm" id="batch-close-selected-btn">Khóa các lớp đã chọn</button>
+                <button type="button" class="btn btn-danger btn-sm" id="batch-close-all-btn">Khóa tất cả lớp</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="teacher-section teacher-section--ocean">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 2</span>
+              <span>Danh sách Lớp (${classes.length} lớp) — Tick chọn nhiều hoặc bấm Mở từng lớp</span>
+            </h2>
+          </div>
+          <div class="teacher-section-body">
+            <div class="class-quick-grid">
+              ${classes
+                .map((c) => {
+                  const isChecked = selectedSet.has(String(c.id));
+                  return `
+                    <div class="class-quick-tile ${c.isOpenForExam ? 'is-open' : ''} ${
+                      isChecked ? 'is-selected' : ''
+                    }" data-open-tile="${escapeHtml(c.id)}">
+                      <label class="class-quick-tile-head class-select-label">
+                        <span class="class-select-title">
+                          <input type="checkbox" class="open-class-checkbox" data-select-open-class="${escapeHtml(c.id)}" ${
+                            isChecked ? 'checked' : ''
+                          } />
+                          <strong>Lớp ${escapeHtml(c.name)}</strong>
+                        </span>
+                        <span class="chip ${c.isOpenForExam ? 'success' : ''}">${
+                          c.isOpenForExam ? 'ĐANG MỞ' : 'Đang khóa'
+                        }</span>
+                      </label>
+                      <div class="muted">Khối ${c.grade} • ${c.studentCount} học sinh</div>
+                      <div class="class-quick-tile-actions">
+                        <button type="button" class="btn btn-sm ${
+                          c.isOpenForExam ? 'btn-primary' : 'btn-soft'
+                        }" data-quick-exclusive="${escapeHtml(c.id)}">
+                          ${c.isOpenForExam ? 'Chỉ mở lớp này' : 'Chỉ mở lớp này'}
+                        </button>
+                        <button type="button" class="btn btn-sm ${
+                          c.isOpenForExam ? 'btn-exit' : 'btn-secondary'
+                        }" data-quick-toggle="${escapeHtml(c.id)}">
+                          ${c.isOpenForExam ? 'Khóa lớp' : 'Mở thêm'}
+                        </button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
           </div>
         </section>
       `;
-    }
-    const openNames = classes.filter((c) => c.isOpenForExam).map((c) => c.name);
-    return `
-      <section class="teacher-section ${toneClass}">
-        <div class="teacher-section-head">
-          <div class="toolbar-group">
-            <h2 class="teacher-section-title">
-              <span class="section-zone-badge">${escapeHtml(zoneLabel)}</span>
-              <span>Điều khiển Mở Lớp vào thi</span>
-            </h2>
-            ${
-              openNames.length > 0
-                ? `<span class="chip success">Đang mở: ${openNames.map(escapeHtml).join(', ')}</span>`
-                : '<span class="chip warning">Chưa mở lớp nào</span>'
-            }
-          </div>
-          ${
-            state.tab !== 'classes'
-              ? `<button type="button" class="btn btn-back btn-sm" data-goto-classes>Quản lý Lớp &amp; HS →</button>`
-              : ''
+
+      const syncSelectionUi = () => {
+        const curSet = new Set(state.selectedOpenClassIds.map(String));
+        const badge = container.querySelector('#open-cls-selected-badge');
+        if (badge) badge.textContent = `Đã chọn: ${curSet.size} / ${classes.length} lớp`;
+        container.querySelectorAll('[data-open-tile]').forEach((tile) => {
+          const cid = tile.getAttribute('data-open-tile');
+          const checked = curSet.has(String(cid));
+          tile.classList.toggle('is-selected', checked);
+          const cb = tile.querySelector('[data-select-open-class]');
+          if (cb) cb.checked = checked;
+        });
+      };
+
+      container.querySelectorAll('[data-select-open-class]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+          const cid = String(cb.dataset.selectOpenClass);
+          const cur = new Set(state.selectedOpenClassIds.map(String));
+          if (cb.checked) cur.add(cid);
+          else cur.delete(cid);
+          state.selectedOpenClassIds = Array.from(cur);
+          syncSelectionUi();
+        });
+      });
+
+      container.querySelector('#open-cls-select-all-btn')?.addEventListener('click', () => {
+        state.selectedOpenClassIds = classes.map((c) => String(c.id));
+        syncSelectionUi();
+      });
+
+      container.querySelector('#open-cls-clear-btn')?.addEventListener('click', () => {
+        state.selectedOpenClassIds = [];
+        syncSelectionUi();
+      });
+
+      container.querySelectorAll('[data-select-grade]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const g = Number(btn.dataset.selectGrade);
+          const cur = new Set(state.selectedOpenClassIds.map(String));
+          const gradeIds = classes.filter((c) => Number(c.grade) === g).map((c) => String(c.id));
+          const allSelected = gradeIds.length > 0 && gradeIds.every((id) => cur.has(id));
+          if (allSelected) {
+            gradeIds.forEach((id) => cur.delete(id));
+          } else {
+            gradeIds.forEach((id) => cur.add(id));
           }
-        </div>
-        <div class="teacher-section-body">
-          <div class="class-quick-grid">
-            ${classes
-              .map(
-                (c) => `
-                <div class="class-quick-tile ${c.isOpenForExam ? 'is-open' : ''}">
-                  <div class="class-quick-tile-head">
-                    <strong>Lớp ${escapeHtml(c.name)}</strong>
-                    <span class="chip">Khối ${c.grade} • ${c.studentCount} HS</span>
-                  </div>
-                  <div class="class-quick-tile-actions">
-                    <button type="button" class="btn btn-sm ${
-                      c.isOpenForExam ? 'btn-primary' : 'btn-soft'
-                    }" data-quick-exclusive="${escapeHtml(c.id)}">
-                      ${c.isOpenForExam ? 'Đang mở' : 'Chỉ mở lớp này'}
-                    </button>
-                    <button type="button" class="btn btn-sm ${
-                      c.isOpenForExam ? 'btn-exit' : 'btn-secondary'
-                    }" data-quick-toggle="${escapeHtml(c.id)}">
-                      ${c.isOpenForExam ? 'Khóa' : 'Mở thêm'}
-                    </button>
-                  </div>
-                </div>
-              `
-              )
-              .join('')}
-          </div>
-        </div>
-      </section>
-    `;
+          state.selectedOpenClassIds = Array.from(cur);
+          syncSelectionUi();
+        });
+      });
+
+      const runBatchOpenAction = (btn, action, busyLabel, successMsgBuilder) =>
+        withBusyButton(
+          btn,
+          async () => {
+            if (action !== 'close_all' && state.selectedOpenClassIds.length === 0) {
+              showToast('Vui lòng tick chọn ít nhất 1 lớp trước khi thao tác.', 'error');
+              return;
+            }
+            try {
+              const res = await apiRequest('/api/teacher/classes/open-batch', {
+                method: 'POST',
+                body: { classIds: state.selectedOpenClassIds, action },
+                auth: true,
+              });
+              invalidateClassCache();
+              showToast(successMsgBuilder(res), 'success');
+              await loadAndRenderOpenClassesTab(container, { force: true });
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          },
+          busyLabel
+        );
+
+      const batchOpenOnlyBtn = container.querySelector('#batch-open-only-btn');
+      batchOpenOnlyBtn?.addEventListener('click', () =>
+        runBatchOpenAction(
+          batchOpenOnlyBtn,
+          'open_only',
+          'Đang mở...',
+          (res) => `Đã mở ${res.openCount} lớp vào thi và khóa các lớp còn lại!`
+        )
+      );
+
+      const batchOpenAddBtn = container.querySelector('#batch-open-add-btn');
+      batchOpenAddBtn?.addEventListener('click', () =>
+        runBatchOpenAction(
+          batchOpenAddBtn,
+          'open_add',
+          'Đang mở thêm...',
+          (res) => `Đã cập nhật: hiện có ${res.openCount} lớp đang mở thi.`
+        )
+      );
+
+      const batchCloseSelBtn = container.querySelector('#batch-close-selected-btn');
+      batchCloseSelBtn?.addEventListener('click', () =>
+        runBatchOpenAction(
+          batchCloseSelBtn,
+          'close_selected',
+          'Đang khóa...',
+          (res) => `Đã khóa các lớp đã chọn. Còn ${res.openCount} lớp đang mở.`
+        )
+      );
+
+      const batchCloseAllBtn = container.querySelector('#batch-close-all-btn');
+      batchCloseAllBtn?.addEventListener('click', async () => {
+        if (batchCloseAllBtn.disabled) return;
+        const ok = await confirmDialog(
+          'Khóa tất cả các lớp?',
+          'Học sinh ở tất cả các lớp sẽ tạm thời không vào thi được cho đến khi bạn mở lại.',
+          'Khóa tất cả',
+          false
+        );
+        if (!ok) return;
+        await runBatchOpenAction(
+          batchCloseAllBtn,
+          'close_all',
+          'Đang khóa...',
+          () => 'Đã khóa tất cả các lớp!'
+        );
+      });
+
+      const refreshOpenBtn = container.querySelector('#refresh-open-classes-btn');
+      refreshOpenBtn?.addEventListener('click', () =>
+        withBusyButton(
+          refreshOpenBtn,
+          async () => {
+            invalidateClassCache();
+            await loadAndRenderOpenClassesTab(container, { force: true });
+          },
+          'Đang tải...'
+        )
+      );
+
+      container.querySelector('#open-classes-goto-classes-btn')?.addEventListener('click', () => {
+        state.tab = 'classes';
+        renderShell();
+      });
+
+      bindQuickClassBarEvents(container, () => loadAndRenderOpenClassesTab(container, { force: true }));
+    };
+
+    const hasWarm = state.classesFetchedAt > 0;
+    if (!force && hasWarm) {
+      paintOpenClassesView();
+      if (Date.now() - state.classesFetchedAt < TEACHER_CACHE_TTL_MS) return;
+      const prevSnap = JSON.stringify(state.classes);
+      refreshClasses(true)
+        .then(() => {
+          if (state.tab !== 'open-classes' || !container.isConnected) return;
+          if (JSON.stringify(state.classes) !== prevSnap) {
+            paintOpenClassesView();
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (!force && state.classes.length === 0) {
+      container.innerHTML = `<div class="card empty-state">Đang tải danh sách lớp...</div>`;
+    }
+    try {
+      await refreshClasses(force);
+      if (state.tab === 'open-classes' && container.isConnected) {
+        paintOpenClassesView();
+      }
+    } catch (err) {
+      container.innerHTML = `<div class="card empty-state">${escapeHtml(err.message)}</div>`;
+    }
   }
 
   function bindQuickClassBarEvents(container, reloadFn) {
     container.querySelectorAll('[data-goto-classes]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.tab = 'classes';
+        renderShell();
+      });
+    });
+    container.querySelectorAll('[data-goto-open-classes]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.tab = 'open-classes';
         renderShell();
       });
     });
@@ -615,19 +910,29 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
 
   async function loadAndRenderExamsTab(container, { force = false } = {}) {
     const paintExamsView = () => {
+      updateNavClassBadges();
       const classes = state.classes;
       const classMap = new Map(classes.map((c) => [c.id, c]));
-      const quickBarHtml = renderActiveClassQuickBar(classes);
+      const openNames = classes.filter((c) => c.isOpenForExam).map((c) => c.name);
+      const openStatusPill =
+        classes.length === 0
+          ? `<button type="button" class="btn btn-soft btn-sm" data-goto-open-classes>Mở lớp vào thi →</button>`
+          : openNames.length > 0
+          ? `<button type="button" class="btn btn-soft btn-sm" data-goto-open-classes title="Chuyển sang phân hệ Mở lớp vào thi">Đang mở (${openNames.length}): ${openNames.map(escapeHtml).join(', ')} →</button>`
+          : `<button type="button" class="btn btn-exit btn-sm" data-goto-open-classes title="Chưa có lớp nào mở thi — bấm để mở lớp">Chưa mở lớp nào → Mở lớp</button>`;
 
       if (state.exams.length === 0) {
         container.innerHTML = `
-          ${quickBarHtml}
           <section class="teacher-section teacher-section--ocean">
             <div class="teacher-section-head">
-              <h2 class="teacher-section-title">
-                <span class="section-zone-badge">Khu vực 2</span>
-                <span>Danh sách Đề thi</span>
-              </h2>
+              <div class="toolbar-group">
+                <h2 class="teacher-section-title">
+                  <span class="section-zone-badge">Quản lý Đề thi</span>
+                  <span>Danh sách Đề thi</span>
+                </h2>
+                ${openStatusPill}
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="refresh-exams-btn">Làm mới</button>
             </div>
             <div class="teacher-section-body empty-state">
               <p>Chưa có đề thi nào.</p>
@@ -639,6 +944,17 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
           </section>
         `;
         bindQuickClassBarEvents(container, () => loadAndRenderExamsTab(container, { force: true }));
+        document.getElementById('refresh-exams-btn')?.addEventListener('click', () =>
+          withBusyButton(
+            document.getElementById('refresh-exams-btn'),
+            async () => {
+              invalidateExamCache();
+              invalidateClassCache();
+              await loadAndRenderExamsTab(container, { force: true });
+            },
+            'Đang tải...'
+          )
+        );
         document.getElementById('empty-create-btn')?.addEventListener('click', () => {
           state.editingExam = createBlankExam();
           renderShell();
@@ -653,13 +969,15 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
       }
 
       container.innerHTML = `
-        ${quickBarHtml}
         <section class="teacher-section teacher-section--ocean">
           <div class="teacher-section-head">
-            <h2 class="teacher-section-title">
-              <span class="section-zone-badge">Khu vực 2</span>
-              <span>Quản lý Danh sách Đề thi (${state.exams.length} đề)</span>
-            </h2>
+            <div class="toolbar-group">
+              <h2 class="teacher-section-title">
+                <span class="section-zone-badge">Đề thi</span>
+                <span>Quản lý Danh sách Đề thi (${state.exams.length} đề)</span>
+              </h2>
+              ${openStatusPill}
+            </div>
             <div class="toolbar-group">
               <button type="button" class="btn btn-secondary btn-sm" id="refresh-exams-btn">Làm mới</button>
               <button type="button" class="btn btn-soft btn-sm" id="inline-upload-docx-btn">Upload đề (.docx)</button>
@@ -997,16 +1315,10 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
   }
 
   async function loadAndRenderClassesTab(container, { force = false } = {}) {
-    const renderClassesDynamic = (quickHost, listHost) => {
+    const renderClassesDynamic = (listHost) => {
+      updateNavClassBadges();
       const classes = state.classes;
       const qLower = state.classSearchText.trim().toLowerCase();
-      if (quickHost) {
-        quickHost.innerHTML = renderActiveClassQuickBar(classes, {
-          zoneLabel: 'Khu vực 2',
-          toneClass: 'teacher-section--ocean',
-        });
-        bindQuickClassBarEvents(quickHost, () => loadAndRenderClassesTab(container, { force: true }));
-      }
 
       if (classes.length === 0) {
         listHost.innerHTML = `<div class="empty-state">Chưa có lớp nào. Hãy thêm lớp ở Khu vực 1 phía trên.</div>`;
@@ -1259,27 +1571,32 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
           </div>
         </section>
 
-        <div id="classes-quick-host"></div>
-
         <section class="teacher-section teacher-section--indigo">
           <div class="teacher-section-head">
             <h2 class="teacher-section-title">
-              <span class="section-zone-badge">Khu vực 3</span>
+              <span class="section-zone-badge">Khu vực 2</span>
               <span>Danh sách Lớp &amp; Học sinh</span>
             </h2>
-            <input id="class-stu-search" class="input" style="max-width:250px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
+            <div class="toolbar-group">
+              <input id="class-stu-search" class="input" style="max-width:250px;" placeholder="Tìm nhanh tên HS, SBD, lớp..." value="${escapeHtml(state.classSearchText)}" />
+              <button type="button" class="btn btn-soft btn-sm" id="classes-goto-open-btn">Mở lớp vào thi →</button>
+            </div>
           </div>
           <div class="teacher-section-body" id="classes-list-host"></div>
         </section>
       `;
 
-      const quickHost = container.querySelector('#classes-quick-host');
       const listHost = container.querySelector('#classes-list-host');
-      renderClassesDynamic(quickHost, listHost);
+      renderClassesDynamic(listHost);
+
+      container.querySelector('#classes-goto-open-btn')?.addEventListener('click', () => {
+        state.tab = 'open-classes';
+        renderShell();
+      });
 
       document.getElementById('class-stu-search').addEventListener('input', (e) => {
         state.classSearchText = e.target.value;
-        renderClassesDynamic(null, listHost);
+        renderClassesDynamic(listHost);
       });
 
       const refreshClsBtn = document.getElementById('refresh-classes-btn');
@@ -1331,9 +1648,8 @@ function renderTeacherWorkspace(app, serverUrls, spreadsheetUrl = '') {
         .then(() => {
           if (state.tab !== 'classes' || !container.isConnected) return;
           if (JSON.stringify(state.classes) !== prevSnap) {
-            const quickHost = container.querySelector('#classes-quick-host');
             const listHost = container.querySelector('#classes-list-host');
-            if (listHost) renderClassesDynamic(quickHost, listHost);
+            if (listHost) renderClassesDynamic(listHost);
           }
         })
         .catch(() => {});
@@ -1578,12 +1894,15 @@ HS003, Trần Thảo Vy" required></textarea>
           : '';
         exportHost.innerHTML = `${quickPickHtml}${bulkDelBtn}`;
         exportHost.querySelectorAll('[data-pick-export-exam]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const sel = container.querySelector('#filter-exam');
-            if (sel) {
-              sel.value = btn.dataset.pickExportExam;
-              sel.dispatchEvent(new Event('change'));
-            }
+          btn.addEventListener('click', async () => {
+            const pickedId = btn.dataset.pickExportExam;
+            state.draftExamId = pickedId;
+            state.draftClass = '';
+            const exSel = container.querySelector('#filter-exam');
+            const clsSel = container.querySelector('#filter-class');
+            if (exSel) exSel.value = pickedId;
+            if (clsSel) clsSel.value = '';
+            await applySubmissionFilters(btn);
           });
         });
         exportHost.querySelector('#bulk-delete-subs-btn')?.addEventListener('click', (ev) => {
@@ -1652,18 +1971,99 @@ HS003, Trần Thảo Vy" required></textarea>
       bindDownloadBtn('#export-json-btn', 'json', `BaiLam_${slug}${selectedExamObj.code}.json`);
     };
 
-    const syncClassSelectOptions = (classes) => {
+    const syncClassSelectOptions = (classes, preferredValue = state.draftClass) => {
       const sel = container.querySelector('#filter-class');
       if (!sel) return;
+      const list = classes || [];
+      const hasVal = preferredValue && list.includes(preferredValue);
       sel.innerHTML = `
         <option value="">Tất cả lớp</option>
-        ${(classes || [])
+        ${list
           .map(
             (cls) =>
-              `<option value="${escapeHtml(cls)}" ${state.selectedClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
+              `<option value="${escapeHtml(cls)}" ${hasVal && preferredValue === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
           )
           .join('')}
       `;
+      if (!hasVal && preferredValue) {
+        state.draftClass = '';
+      }
+    };
+
+    const syncFilterStatusHint = () => {
+      const hint = container.querySelector('#filter-status-hint');
+      if (!hint) return;
+      const dirty =
+        state.draftExamId !== state.selectedExamId ||
+        state.draftClass !== state.selectedClass ||
+        state.draftSortMode !== state.sortMode ||
+        state.draftSearchText.trim() !== state.searchText.trim();
+
+      if (dirty) {
+        hint.innerHTML = `<span class="chip warning">Đã chọn điều kiện lọc mới — bấm nút <strong>Lọc</strong> để cập nhật bảng điểm</span>`;
+        return;
+      }
+
+      const activeParts = [];
+      if (state.selectedExamId) {
+        const ex = state.exams.find((e) => e.id === state.selectedExamId);
+        activeParts.push(`Đề: ${ex ? ex.code : state.selectedExamId}`);
+      } else {
+        activeParts.push('Tất cả đề');
+      }
+      activeParts.push(state.selectedClass ? `Lớp ${state.selectedClass}` : 'Tất cả lớp');
+      if (state.searchText.trim()) activeParts.push(`Từ khóa: "${state.searchText.trim()}"`);
+      hint.innerHTML = `<span class="muted">Đang hiển thị: <strong>${activeParts.map(escapeHtml).join(' • ')}</strong></span>`;
+    };
+
+    const applySubmissionFilters = async (triggerBtn = null) => {
+      const nextExamId = state.draftExamId;
+      const nextClass = state.draftClass;
+      const nextSortMode = state.draftSortMode;
+      const nextSearch = state.draftSearchText;
+      const examChanged = nextExamId !== state.selectedExamId;
+
+      state.selectedExamId = nextExamId;
+      state.selectedClass = nextClass;
+      state.sortMode = nextSortMode;
+      state.searchText = nextSearch;
+
+      if (!examChanged) {
+        renderExportControls();
+        renderDynamicArea();
+        syncFilterStatusHint();
+        if (state.selectedExamId && state.selectedClass) {
+          refreshQuestionStatsForClass();
+        }
+        return;
+      }
+
+      await withBusyButton(
+        triggerBtn,
+        async () => {
+          if (getBestBaseData()) {
+            syncClassSelectOptions(getBestBaseData().classes, state.draftClass);
+            renderExportControls();
+            renderDynamicArea();
+            syncFilterStatusHint();
+          }
+          try {
+            await fetchSubmissionsForExam(state.selectedExamId, false);
+            if (state.tab === 'submissions' && container.isConnected) {
+              syncClassSelectOptions(getBestBaseData()?.classes || [], state.draftClass);
+              renderExportControls();
+              renderDynamicArea();
+              syncFilterStatusHint();
+              if (state.selectedExamId && state.selectedClass) {
+                refreshQuestionStatsForClass();
+              }
+            }
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        },
+        'Đang lọc...'
+      );
     };
 
     const handleBulkDeleteFilteredSubmissions = async (targetClassOverride = null, triggerBtn = null) => {
@@ -1716,8 +2116,10 @@ HS003, Trần Thảo Vy" required></textarea>
     };
 
     const renderDynamicArea = () => {
-      const bodyHost = container.querySelector('#subs-body-host');
-      if (!bodyHost) return;
+      const statsHost = container.querySelector('#subs-stats-host');
+      const tableHost = container.querySelector('#subs-table-host');
+      const countBadge = container.querySelector('#subs-count-badge');
+      if (!statsHost || !tableHost) return;
       const baseData = getBestBaseData();
       if (!baseData) return;
 
@@ -1732,6 +2134,9 @@ HS003, Trần Thảo Vy" required></textarea>
         sttLookup,
       });
       const stats = computeLocalSubmissionStats(submissions);
+      if (countBadge) {
+        countBadge.textContent = `${submissions.length} bài`;
+      }
 
       let questionStats = [];
       if (state.selectedExamId && !state.searchText && submissions.length > 0) {
@@ -1873,7 +2278,7 @@ HS003, Trần Thảo Vy" required></textarea>
         `;
       };
 
-      bodyHost.innerHTML = `
+      statsHost.innerHTML = `
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-label">Tổng bài làm</div>
@@ -1899,7 +2304,7 @@ HS003, Trần Thảo Vy" required></textarea>
             <section class="teacher-section">
               <div class="teacher-section-head">
                 <h2 class="teacher-section-title">
-                  <span class="section-zone-badge">Phân tích</span>
+                  <span class="section-zone-badge">Khu vực 2</span>
                   <span>Tỉ lệ đúng từng câu hỏi (${questionStats.length} câu • ${escapeHtml(classTargetText)})</span>
                 </h2>
                 <button type="button" class="btn btn-secondary btn-sm" id="toggle-qstats-btn">
@@ -1950,27 +2355,17 @@ HS003, Trần Thảo Vy" required></textarea>
           `
             : ''
         }
-
-        <section class="teacher-section teacher-section--indigo">
-          <div class="teacher-section-head">
-            <h2 class="teacher-section-title">
-              <span class="section-zone-badge">Khu vực 3</span>
-              <span>Bảng điểm &amp; Danh sách Bài làm Học sinh (${submissions.length} bài)</span>
-            </h2>
-          </div>
-          <div class="teacher-section-body" style="padding:0;">
-            <div class="table-wrap" style="border:none;border-radius:0;">${renderSubmissionRows()}</div>
-          </div>
-        </section>
       `;
 
-      bodyHost.querySelector('#toggle-qstats-btn')?.addEventListener('click', () => {
+      tableHost.innerHTML = renderSubmissionRows();
+
+      statsHost.querySelector('#toggle-qstats-btn')?.addEventListener('click', () => {
         state.showQuestionStats = !state.showQuestionStats;
         renderDynamicArea();
       });
 
       const bindClsExport = (attr, format, filePrefix, ext) => {
-        bodyHost.querySelectorAll(`[${attr}]`).forEach((btn) => {
+        tableHost.querySelectorAll(`[${attr}]`).forEach((btn) => {
           btn.addEventListener('click', () =>
             withBusyButton(
               btn,
@@ -1998,19 +2393,19 @@ HS003, Trần Thảo Vy" required></textarea>
       bindClsExport('data-cls-csv', 'csv', 'BangDiem', 'csv');
       bindClsExport('data-cls-html', 'html', 'ToanBoBaiLam', 'html');
 
-      bodyHost.querySelectorAll('[data-cls-del-subs]').forEach((btn) => {
+      tableHost.querySelectorAll('[data-cls-del-subs]').forEach((btn) => {
         btn.addEventListener('click', () => {
           handleBulkDeleteFilteredSubmissions(btn.dataset.clsDelSubs, btn);
         });
       });
 
-      bodyHost.querySelectorAll('[data-inspect-sub]').forEach((btn) => {
+      tableHost.querySelectorAll('[data-inspect-sub]').forEach((btn) => {
         btn.addEventListener('click', () =>
           withBusyButton(btn, () => openSubmissionInspector(btn.dataset.inspectSub), 'Đang mở...')
         );
       });
 
-      bodyHost.querySelectorAll('[data-save-sub-html]').forEach((btn) => {
+      tableHost.querySelectorAll('[data-save-sub-html]').forEach((btn) => {
         btn.addEventListener('click', () =>
           withBusyButton(
             btn,
@@ -2029,7 +2424,7 @@ HS003, Trần Thảo Vy" required></textarea>
         );
       });
 
-      bodyHost.querySelectorAll('[data-del-sub]').forEach((btn) => {
+      tableHost.querySelectorAll('[data-del-sub]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const ok = await confirmDialog(
@@ -2064,103 +2459,146 @@ HS003, Trần Thảo Vy" required></textarea>
     const paintSubmissionsScaffold = () => {
       const baseData = getBestBaseData();
       const classes = baseData?.classes || [];
+      state.draftExamId = state.selectedExamId;
+      state.draftClass = state.selectedClass;
+      state.draftSearchText = state.searchText;
+      state.draftSortMode = state.sortMode;
 
       container.innerHTML = `
-        <section class="teacher-section teacher-section--ocean">
-          <div class="teacher-section-head">
-            <h2 class="teacher-section-title">
-              <span class="section-zone-badge">Khu vực 1</span>
-              <span>Bộ lọc Đề thi, Lớp &amp; Sắp xếp</span>
-            </h2>
-            <button type="button" class="btn btn-secondary btn-sm" id="refresh-subs-btn">Làm mới</button>
-          </div>
-          <div class="teacher-section-body">
-            <div class="toolbar-group">
-              <select class="select" id="filter-exam" style="max-width:290px;">
-                <option value="">-- Tất cả bài thi --</option>
-                ${state.exams
-                  .map(
-                    (ex) =>
-                      `<option value="${escapeHtml(ex.id)}" ${state.selectedExamId === ex.id ? 'selected' : ''}>[${escapeHtml(ex.code)}] ${escapeHtml(ex.title)}</option>`
-                  )
-                  .join('')}
-              </select>
-
-              <select class="select" id="filter-class" style="max-width:160px;">
-                <option value="">Tất cả lớp</option>
-                ${classes
-                  .map(
-                    (cls) =>
-                      `<option value="${escapeHtml(cls)}" ${state.selectedClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
-                  )
-                  .join('')}
-              </select>
-
-              <select class="select" id="filter-sort" style="max-width:220px;">
-                <option value="class" ${state.sortMode === 'class' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; STT</option>
-                <option value="name" ${state.sortMode === 'name' ? 'selected' : ''}>Sắp xếp: Theo Lớp &amp; Tên</option>
-                <option value="time" ${state.sortMode === 'time' ? 'selected' : ''}>Sắp xếp: Mới nộp nhất</option>
-              </select>
-
-              <input class="input" id="filter-search" style="max-width:230px;" placeholder="Tìm tên học sinh, SBD..." value="${escapeHtml(state.searchText)}" />
-            </div>
-          </div>
-        </section>
-
         <section class="teacher-section teacher-section--amber">
           <div class="teacher-section-head">
             <h2 class="teacher-section-title">
-              <span class="section-zone-badge">Khu vực 2</span>
+              <span class="section-zone-badge">Khu vực 1</span>
               <span>Xuất Báo cáo (.xlsx / CSV / HTML) &amp; Xóa DS Điểm</span>
             </h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-subs-btn">Làm mới</button>
           </div>
           <div class="teacher-section-body">
             <div class="export-action-bar" id="subs-export-host" style="margin-top:0;padding-top:0;border-top:none;"></div>
           </div>
         </section>
 
-        <div id="subs-body-host" class="teacher-tab-stack"></div>
+        <div id="subs-stats-host" class="teacher-tab-stack"></div>
+
+        <section class="teacher-section teacher-section--indigo">
+          <div class="teacher-section-head">
+            <h2 class="teacher-section-title">
+              <span class="section-zone-badge">Khu vực 3</span>
+              <span>Bảng điểm &amp; Danh sách Bài làm Học sinh</span>
+              <span class="chip primary" id="subs-count-badge">0 bài</span>
+            </h2>
+          </div>
+          <div class="teacher-section-body" style="padding:0;">
+            <div class="submissions-filter-panel">
+              <div class="submissions-filter-row">
+                <div class="submissions-filter-field">
+                  <label for="filter-exam">Đề thi</label>
+                  <select class="select" id="filter-exam">
+                    <option value="">-- Tất cả bài thi --</option>
+                    ${state.exams
+                      .map(
+                        (ex) =>
+                          `<option value="${escapeHtml(ex.id)}" ${state.draftExamId === ex.id ? 'selected' : ''}>[${escapeHtml(ex.code)}] ${escapeHtml(ex.title)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="submissions-filter-field" style="max-width:190px;">
+                  <label for="filter-class">Lớp theo dõi</label>
+                  <select class="select" id="filter-class">
+                    <option value="">Tất cả lớp</option>
+                    ${classes
+                      .map(
+                        (cls) =>
+                          `<option value="${escapeHtml(cls)}" ${state.draftClass === cls ? 'selected' : ''}>Lớp ${escapeHtml(cls)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>
+
+                <div class="submissions-filter-field" style="max-width:225px;">
+                  <label for="filter-sort">Sắp xếp theo</label>
+                  <select class="select" id="filter-sort">
+                    <option value="class" ${state.draftSortMode === 'class' ? 'selected' : ''}>Lớp &amp; STT</option>
+                    <option value="name" ${state.draftSortMode === 'name' ? 'selected' : ''}>Lớp &amp; Tên</option>
+                    <option value="time" ${state.draftSortMode === 'time' ? 'selected' : ''}>Mới nộp nhất</option>
+                  </select>
+                </div>
+
+                <div class="submissions-filter-field">
+                  <label for="filter-search">Tìm tên học sinh, SBD</label>
+                  <input class="input" id="filter-search" placeholder="Nhập tên HS hoặc SBD..." value="${escapeHtml(state.draftSearchText)}" />
+                </div>
+
+                <div class="submissions-filter-actions">
+                  <button type="button" class="btn btn-primary" id="apply-subs-filter-btn">Lọc</button>
+                  <button type="button" class="btn btn-secondary" id="reset-subs-filter-btn">Đặt lại</button>
+                </div>
+              </div>
+              <div id="filter-status-hint" class="submissions-filter-hint"></div>
+            </div>
+
+            <div class="table-wrap" id="subs-table-host" style="border:none;border-radius:0;"></div>
+          </div>
+        </section>
       `;
 
       renderExportControls();
       renderDynamicArea();
+      syncFilterStatusHint();
 
-      document.getElementById('filter-exam').addEventListener('change', async (e) => {
-        state.selectedExamId = e.target.value;
-        state.selectedClass = '';
-        renderExportControls();
-        if (getBestBaseData()) {
-          syncClassSelectOptions(getBestBaseData().classes);
-          renderDynamicArea();
+      const examSel = document.getElementById('filter-exam');
+      const classSel = document.getElementById('filter-class');
+      const sortSel = document.getElementById('filter-sort');
+      const searchInput = document.getElementById('filter-search');
+      const applyFilterBtn = document.getElementById('apply-subs-filter-btn');
+      const resetFilterBtn = document.getElementById('reset-subs-filter-btn');
+
+      examSel.addEventListener('change', (e) => {
+        state.draftExamId = e.target.value;
+        state.draftClass = '';
+        const cachedExamEntry = getCachedSubsEntry(state.draftExamId);
+        syncClassSelectOptions(
+          (cachedExamEntry?.data?.classes) || (getBestBaseData()?.classes || []),
+          state.draftClass
+        );
+        syncFilterStatusHint();
+      });
+
+      classSel.addEventListener('change', (e) => {
+        state.draftClass = e.target.value;
+        syncFilterStatusHint();
+      });
+
+      sortSel.addEventListener('change', (e) => {
+        state.draftSortMode = e.target.value;
+        syncFilterStatusHint();
+      });
+
+      searchInput.addEventListener('input', (e) => {
+        state.draftSearchText = e.target.value;
+        syncFilterStatusHint();
+      });
+
+      searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          applySubmissionFilters(applyFilterBtn);
         }
-        try {
-          await fetchSubmissionsForExam(state.selectedExamId, false);
-          if (state.tab === 'submissions' && container.isConnected) {
-            syncClassSelectOptions(getBestBaseData()?.classes || []);
-            renderExportControls();
-            renderDynamicArea();
-          }
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
       });
 
-      document.getElementById('filter-class').addEventListener('change', (e) => {
-        state.selectedClass = e.target.value;
-        renderExportControls();
-        renderDynamicArea();
-        refreshQuestionStatsForClass();
-      });
+      applyFilterBtn.addEventListener('click', () => applySubmissionFilters(applyFilterBtn));
 
-      document.getElementById('filter-sort').addEventListener('change', (e) => {
-        state.sortMode = e.target.value;
-        renderDynamicArea();
-      });
-
-      document.getElementById('filter-search').addEventListener('input', (e) => {
-        state.searchText = e.target.value;
-        renderExportControls();
-        renderDynamicArea();
+      resetFilterBtn.addEventListener('click', async () => {
+        state.draftExamId = '';
+        state.draftClass = '';
+        state.draftSortMode = 'class';
+        state.draftSearchText = '';
+        examSel.value = '';
+        sortSel.value = 'class';
+        searchInput.value = '';
+        await applySubmissionFilters(resetFilterBtn);
       });
 
       const refreshSubsBtn = document.getElementById('refresh-subs-btn');
@@ -2613,12 +3051,23 @@ function renderExamBuilder(app, initialExam, classes, { onCancel, onSaved }) {
               <label>Thời gian (phút, 0 = không giới hạn)</label>
               <input type="number" min="0" max="360" class="input" id="ex-duration" value="${exam.durationMinutes}" />
             </div>
-            <div class="field">
-              <label>Màu chủ đề</label>
+            <div class="field" style="grid-column:1 / -1;">
+              <label>
+                Màu chủ đề giao diện đề thi
+                <span class="chip" id="ex-color-name-chip" style="margin-left:8px;">${escapeHtml(
+                  THEME_COLOR_OPTIONS.find((item) => item.color === exam.themeColor)?.label || exam.themeColor
+                )}</span>
+              </label>
               <div class="color-swatches">
-                ${THEME_COLORS.map(
-                  (c) =>
-                    `<button type="button" class="color-swatch ${exam.themeColor === c ? 'active' : ''}" data-color="${c}" style="background:${c};" aria-label="Chọn màu ${c}"></button>`
+                ${THEME_COLOR_OPTIONS.map(
+                  (item) =>
+                    `<button type="button" class="color-swatch ${
+                      exam.themeColor === item.color ? 'active' : ''
+                    }" data-color="${item.color}" data-color-label="${escapeHtml(
+                      item.label
+                    )}" style="background:${item.color};" title="${escapeHtml(
+                      item.label
+                    )}" aria-label="Chọn màu ${escapeHtml(item.label)}"></button>`
                 ).join('')}
               </div>
             </div>
